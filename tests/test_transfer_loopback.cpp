@@ -9,6 +9,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <thread>
 
 using namespace lsx::transfer;
 namespace fs = std::filesystem;
@@ -230,3 +231,42 @@ LSX_TEST(Transfer, SharedDestinationSerializesTheSameBatch)
     LSX_EXPECT_EQ(firstSend.get().status, "ok");
     LSX_EXPECT_EQ(sha256File(fixture.result(file)), sha256File(file));
 }
+
+#ifdef LSX_TRANSFER_WITH_UDT
+LSX_TEST(Transfer, HruftFilesAndResume)
+{
+    Fixture fixture;
+    const auto file = fixture.create("弱网 续传.bin", chunkSize * 9 + 11);
+    TransferManager receiver(fixture.recvDevice, fixture.options, acceptEverything());
+    receiver.listen(fixture.inbox);
+    LSX_EXPECT_TRUE(receiver.weakListening());
+    fixture.recvDevice.tcp_port = receiver.port();
+
+    fixture.options.transport = FileTransport::Hruft;
+    std::atomic<bool> cancel{false};
+    TransferCallbacks callbacks;
+    std::uint64_t resumeOffset = 0;
+    bool firstSend = true;
+    callbacks.progress = [&](const TransferRecord&, std::uint64_t bytes) {
+        if (firstSend && bytes >= chunkSize) cancel = true;
+        if (!firstSend && resumeOffset == 0) resumeOffset = bytes;
+    };
+    TransferManager sender(fixture.sendDevice, fixture.options, callbacks);
+    auto interrupted = sender.sendFiles(fixture.recvDevice, {file}, &cancel);
+    if (interrupted.status != "partial") std::cerr << interrupted.error << '\n';
+    LSX_EXPECT_EQ(interrupted.status, "partial");
+    receiver.stop();
+    receiver.listen(fixture.inbox);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!receiver.weakListening() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    LSX_EXPECT_TRUE(receiver.weakListening());
+    cancel = false;
+    firstSend = false;
+    const auto retried = sender.sendFiles(fixture.recvDevice, {file}, &cancel);
+    if (retried.status != "ok") std::cerr << retried.error << '\n';
+    LSX_EXPECT_EQ(retried.status, "ok");
+    LSX_EXPECT_TRUE(resumeOffset >= chunkSize);
+    LSX_EXPECT_EQ(sha256File(fixture.result(file)), sha256File(file));
+}
+#endif

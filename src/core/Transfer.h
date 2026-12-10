@@ -8,12 +8,16 @@
 
 namespace lsx::transfer {
 
+enum class FileTransport { Tcp, Hruft };
+bool hruftAvailable();
+
 struct TransferOptions {
     Bytes key;
     bool encrypt = true;
     std::size_t block_size = chunkSize;
     unsigned max_parallel = 3;
     bool gzip = false;
+    FileTransport transport = FileTransport::Tcp;
 };
 
 struct TransferRecord {
@@ -45,6 +49,7 @@ public:
     void stop();
     std::uint16_t port() const;
     bool receiving() const;
+    bool weakListening() const;
     TransferRecord sendFiles(const DeviceInfo& peer, const std::vector<std::filesystem::path>& paths,
                              const std::atomic<bool>* cancel = nullptr) const;
     TransferRecord sendClipboard(const DeviceInfo& peer, const std::string& text,

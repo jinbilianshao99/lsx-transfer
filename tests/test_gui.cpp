@@ -2,13 +2,18 @@
 #include "core/Settings.h"
 #include "core/Transfer.h"
 #include "gui/MainWindow.h"
+#include "gui/SystemClipboard.h"
 
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
-#include <QClipboard>
 #include <QDragEnterEvent>
 #include <QFile>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QDialogButtonBox>
+#include <QTimer>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMimeData>
@@ -72,7 +77,7 @@ void GuiTest::dragFileAndAcceptClipboard()
 
     auto* devices = window.findChild<QListWidget*>("deviceList");
     QVERIFY(devices);
-    QTRY_VERIFY_WITH_TIMEOUT(devices->count() >= 1, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!devices->findItems("配对设备", Qt::MatchStartsWith).isEmpty(), 5000);
     const auto matches = devices->findItems("配对设备", Qt::MatchStartsWith);
     QCOMPARE(matches.size(), 1);
     devices->setCurrentItem(matches.front());
@@ -99,9 +104,9 @@ void GuiTest::dragFileAndAcceptClipboard()
         }
     }
     QVERIFY(!received.empty());
-    QCOMPARE(sha256File(received), sha256File(fs::u8path(file.fileName().toStdString())));
+    QVERIFY(sha256File(received) == sha256File(fs::u8path(file.fileName().toStdString())));
 
-    QApplication::clipboard()->setText("从界面发送");
+    QVERIFY(writeSystemClipboard(window, QString("从界面发送")));
     const auto actions = window.findChildren<QAction*>();
     const auto action = std::find_if(actions.begin(), actions.end(), [](QAction* value) {
         return value->text() == "发送剪贴板";
@@ -116,9 +121,39 @@ void GuiTest::dragFileAndAcceptClipboard()
     QMessageBox* prompt = nullptr;
     QTRY_VERIFY_WITH_TIMEOUT((prompt = window.findChild<QMessageBox*>("incomingRequest")), 5000);
     QTest::mouseClick(prompt->button(QMessageBox::Yes), Qt::LeftButton);
-    QTRY_COMPARE_WITH_TIMEOUT(QApplication::clipboard()->text(), QString("来自对端的剪贴板"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(readSystemClipboard(window) == QString("来自对端的剪贴板"), 5000);
     QTRY_VERIFY_WITH_TIMEOUT(reply.wait_for(std::chrono::seconds(0)) == std::future_status::ready, 5000);
-    QCOMPARE(reply.get().status, std::string("ok"));
+    QVERIFY(reply.get().status == "ok");
+
+    const auto buttons = window.findChildren<QPushButton*>();
+    const auto direct = std::find_if(buttons.begin(), buttons.end(), [](QPushButton* button) {
+        return button->text() == QString("＋ IP 直连");
+    });
+    QVERIFY(direct != buttons.end());
+    bool filled = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* address = dialog->findChild<QLineEdit*>("directAddress");
+        auto* port = dialog->findChild<QSpinBox*>();
+        auto* controls = dialog->findChild<QDialogButtonBox*>();
+        if (!address || !port || !controls) {
+            dialog->reject();
+            return;
+        }
+        address->setText("127.0.0.1");
+        port->setValue(manager.port());
+        filled = true;
+        controls->button(QDialogButtonBox::Ok)->click();
+    });
+    (*direct)->click();
+    QVERIFY(filled);
+    QVERIFY(devices->currentItem());
+    QVERIFY(devices->currentItem()->text().contains("127.0.0.1"));
+    receivedClipboard = false;
+    QVERIFY(writeSystemClipboard(window, QString("从界面发送")));
+    (*action)->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(receivedClipboard.load(), 5000);
 }
 
 QTEST_MAIN(GuiTest)

@@ -1,17 +1,23 @@
 #include "core/Transfer.h"
 
 #include "core/Crypto.h"
+#include "core/Discovery.h"
 #include "core/FilePath.h"
 #include "core/ReceiveLock.h"
 #include "core/TcpSocket.h"
+#ifdef LSX_TRANSFER_WITH_UDT
+#include "core/UdtSocket.h"
+#endif
 #include "Serialize/Serialize.h"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <set>
 #include <thread>
+#include <variant>
 
 namespace lsx::transfer {
 namespace fs = std::filesystem;
@@ -19,10 +25,15 @@ namespace {
 constexpr std::size_t macSize = 32;
 constexpr std::size_t nonceSize = 32;
 constexpr auto handshakeTimeout = std::chrono::seconds(5);
+#ifdef LSX_TRANSFER_WITH_UDT
+using WireSocket = std::variant<TcpSocket, UdtSocket>;
+#else
+using WireSocket = std::variant<TcpSocket>;
+#endif
 
 class Channel {
 public:
-    Channel(TcpSocket socket, const Bytes& key, bool sender, const std::atomic<bool>* cancel)
+    Channel(WireSocket socket, const Bytes& key, bool sender, const std::atomic<bool>* cancel)
         : socket_(std::move(socket)), cancel_(cancel)
     {
         const auto nonce = randomBytes(nonceSize);
@@ -105,20 +116,24 @@ private:
 
     void rawSend(MsgType type, const Bytes& data)
     {
-        socket_.write(encodeFrame(type, data), cancel_);
+        const auto bytes = encodeFrame(type, data);
+        std::visit([&](const auto& socket) { socket.write(bytes, cancel_); }, socket_);
     }
 
     Frame rawRead(std::size_t limit, std::chrono::seconds timeout)
     {
         Frame frame;
         std::uint32_t size = 0;
-        if (!decodeHeader(socket_.read(frameHeaderSize, cancel_, timeout), frame.type, size) || size > limit)
-            throw std::runtime_error("TCP 帧头无效");
-        frame.payload = socket_.read(size, cancel_, timeout);
+        const auto read = [&](std::size_t length) {
+            return std::visit([&](const auto& socket) { return socket.read(length, cancel_, timeout); }, socket_);
+        };
+        if (!decodeHeader(read(frameHeaderSize), frame.type, size) || size > limit)
+            throw std::runtime_error("传输帧头无效");
+        frame.payload = read(size);
         return frame;
     }
 
-    TcpSocket socket_;
+    WireSocket socket_;
     const std::atomic<bool>* cancel_;
     Bytes sendKey_, receiveKey_;
     std::uint64_t sent_ = 0, received_ = 0;
@@ -364,7 +379,7 @@ struct TransferManager::Impl {
             throw std::runtime_error("传输配置无效，请设置 32 字节共享密钥");
     }
 
-    void receive(TcpSocket socket, DeviceInfo peer)
+    void receive(WireSocket socket, DeviceInfo peer)
     {
         struct ActiveConnection {
             std::atomic<unsigned>& count;
@@ -444,15 +459,27 @@ struct TransferManager::Impl {
                     std::cerr << "无法通知对端：" << notifyError.what() << '\n';
                 }
             }
-            if (!authenticated && !stop) std::cerr << "拒绝 TCP 连接：" << error.what() << '\n';
+            if (!authenticated && !stop) std::cerr << "拒绝传输连接：" << error.what() << '\n';
         }
         if (authenticated) notifyFinished(callbacks, record);
     }
 
-    Channel open(const DeviceInfo& peer, const std::atomic<bool>* cancel) const
+    static WireSocket connect(const DeviceInfo& peer, FileTransport transport,
+                              const std::atomic<bool>* cancel)
     {
-        auto socket = TcpSocket::connectTo(peer, cancel);
-        Channel channel(std::move(socket), options.key, true, cancel);
+        if (transport == FileTransport::Hruft) {
+#ifdef LSX_TRANSFER_WITH_UDT
+            return UdtSocket::connectTo(peer, cancel);
+#else
+            throw std::runtime_error("当前版本未包含 HRUFT 弱网传输");
+#endif
+        }
+        return TcpSocket::connectTo(peer, cancel);
+    }
+
+    Channel open(const DeviceInfo& peer, FileTransport transport, const std::atomic<bool>* cancel) const
+    {
+        Channel channel(connect(peer, transport, cancel), options.key, true, cancel);
         channel.send(MsgType::Hello, encode(self));
         DeviceInfo remote;
         if (!decode(channel.expect(MsgType::Hello).payload, remote) ||
@@ -461,13 +488,34 @@ struct TransferManager::Impl {
         return channel;
     }
 
-    void serve(TcpSocket listener)
+    void serve(TcpSocket listener
+#ifdef LSX_TRANSFER_WITH_UDT
+               , UdtSocket weakListener
+#endif
+    )
     {
         struct Worker { std::shared_ptr<std::atomic<bool>> done; std::thread thread; };
         std::vector<Worker> workers;
+#ifdef LSX_TRANSFER_WITH_UDT
+        // UDT4 关闭监听后会短时保留 UDP 端口，后台重试可避免阻塞界面。
+        auto retryWeakAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        unsigned attempts = self.tcp_port == Discovery::kDiscoveryPort ? 0 : 6;
+#endif
         workers.reserve(options.max_parallel);
         try {
             while (!stop) {
+#ifdef LSX_TRANSFER_WITH_UDT
+                if (!weakListener && attempts > 0 && std::chrono::steady_clock::now() >= retryWeakAt) {
+                    --attempts;
+                    retryWeakAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    try {
+                        weakListener = UdtSocket::listener(self.tcp_port);
+                        weakReady = true;
+                    } catch (const std::exception& error) {
+                        if (attempts == 0) std::cerr << error.what() << '\n';
+                    }
+                }
+#endif
                 for (auto it = workers.begin(); it != workers.end();) {
                     if (!*it->done) {
                         ++it;
@@ -482,10 +530,26 @@ struct TransferManager::Impl {
                 }
                 DeviceInfo peer;
                 auto client = listener.acceptOne(peer, stop);
-                if (!client) continue;
+                WireSocket connection;
+                if (client) connection = std::move(client);
+#ifdef LSX_TRANSFER_WITH_UDT
+                else if (weakListener) {
+                    try {
+                        auto weakClient = weakListener.acceptOne(peer);
+                        if (!weakClient) continue;
+                        connection = std::move(weakClient);
+                    } catch (const std::exception& error) {
+                        std::cerr << error.what() << '\n';
+                        weakListener = UdtSocket{};
+                        weakReady = false;
+                        continue;
+                    }
+                }
+#endif
+                else continue;
                 auto done = std::make_shared<std::atomic<bool>>(false);
-                workers.push_back({done, std::thread([this, done, peer, client = std::move(client)]() mutable {
-                    receive(std::move(client), peer);
+                workers.push_back({done, std::thread([this, done, peer, connection = std::move(connection)]() mutable {
+                    receive(std::move(connection), peer);
                     *done = true;
                 })});
             }
@@ -503,6 +567,7 @@ struct TransferManager::Impl {
     std::atomic<bool> stop{false};
     std::atomic<unsigned> activeConnections{0};
     std::thread listener;
+    std::atomic<bool> weakReady{false};
 };
 
 TransferManager::TransferManager(DeviceInfo identity, TransferOptions options, TransferCallbacks callbacks)
@@ -518,19 +583,45 @@ void TransferManager::listen(const fs::path& destination)
     auto socket = TcpSocket::listener(impl_->self.tcp_port);
     impl_->self.tcp_port = socket.localPort();
     impl_->stop = false;
+#ifdef LSX_TRANSFER_WITH_UDT
+    UdtSocket weak;
+    if (impl_->self.tcp_port != Discovery::kDiscoveryPort) {
+        try {
+            weak = UdtSocket::listener(impl_->self.tcp_port);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+        }
+    }
+    impl_->weakReady = static_cast<bool>(weak);
+    impl_->listener = std::thread([this, socket = std::move(socket), weak = std::move(weak)]() mutable {
+        impl_->serve(std::move(socket), std::move(weak));
+    });
+#else
     impl_->listener = std::thread([this, socket = std::move(socket)]() mutable {
         impl_->serve(std::move(socket));
     });
+#endif
 }
 
 void TransferManager::stop()
 {
     impl_->stop = true;
     if (impl_->listener.joinable()) impl_->listener.join();
+    impl_->weakReady = false;
 }
 
 std::uint16_t TransferManager::port() const { return impl_->self.tcp_port; }
 bool TransferManager::receiving() const { return impl_->activeConnections != 0; }
+bool TransferManager::weakListening() const { return impl_->weakReady; }
+
+bool hruftAvailable()
+{
+#ifdef LSX_TRANSFER_WITH_UDT
+    return true;
+#else
+    return false;
+#endif
+}
 
 TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vector<fs::path>& paths,
                                           const std::atomic<bool>* cancel) const
@@ -555,7 +646,7 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
         validateManifest(offer);
         offer.transfer_id = digestId(offer, impl_->self.device_id);
         applyOffer(record, offer);
-        auto channel = impl_->open(peer, cancel);
+        auto channel = impl_->open(peer, impl_->options.transport, cancel);
         channel.send(MsgType::Offer, encode(offer));
         OfferAck ack;
         if (!decode(channel.expect(MsgType::OfferAck).payload, ack) || ack.offsets.size() != paths.size())
@@ -574,24 +665,36 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
             std::ifstream file(sources[i], std::ios::binary);
             if (!file.seekg(static_cast<std::streamoff>(offset)))
                 throw std::runtime_error("发送文件定位失败：" + paths[i].u8string());
+            constexpr std::size_t weakWindow = 8;
+            const auto chunksPerWindow = impl_->options.transport == FileTransport::Hruft ? weakWindow : 1;
             while (offset < entry.size) {
-                checkCancelled(cancel);
-                Bytes raw(static_cast<std::size_t>(std::min<std::uint64_t>(
-                    entry.size - offset, impl_->options.block_size)));
-                if (!file.read(reinterpret_cast<char*>(raw.data()), raw.size()))
-                    throw std::runtime_error("发送文件读取失败：" + paths[i].u8string());
-                Chunk chunk;
-                chunk.transfer_id = offer.transfer_id;
-                chunk.rel_path = entry.rel_path;
-                chunk.offset = offset;
-                packChunk(chunk, raw, channel.chunk_key, impl_->options.encrypt, impl_->options.gzip);
-                channel.send(MsgType::DataChunk, encode(chunk));
-                ChunkAck confirmation;
-                offset += raw.size();
-                if (!decode(channel.expect(MsgType::ChunkAck).payload, confirmation) || confirmation.next != offset)
-                    throw std::runtime_error("数据块应答位置不匹配");
-                processed += raw.size();
-                if (impl_->callbacks.progress) impl_->callbacks.progress(record, processed);
+                std::array<std::uint64_t, weakWindow> offsets{};
+                std::size_t count = 0;
+                auto next = offset;
+                while (count < chunksPerWindow && next < entry.size) {
+                    checkCancelled(cancel);
+                    Bytes raw(static_cast<std::size_t>(std::min<std::uint64_t>(
+                        entry.size - next, impl_->options.block_size)));
+                    if (!file.read(reinterpret_cast<char*>(raw.data()), raw.size()))
+                        throw std::runtime_error("发送文件读取失败：" + paths[i].u8string());
+                    Chunk chunk;
+                    chunk.transfer_id = offer.transfer_id;
+                    chunk.rel_path = entry.rel_path;
+                    chunk.offset = next;
+                    packChunk(chunk, raw, channel.chunk_key, impl_->options.encrypt, impl_->options.gzip);
+                    channel.send(MsgType::DataChunk, encode(chunk));
+                    next += raw.size();
+                    offsets[count++] = next;
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    ChunkAck confirmation;
+                    if (!decode(channel.expect(MsgType::ChunkAck).payload, confirmation) ||
+                        confirmation.next != offsets[i])
+                        throw std::runtime_error("数据块应答位置不匹配");
+                    processed += confirmation.next - offset;
+                    offset = confirmation.next;
+                    if (impl_->callbacks.progress) impl_->callbacks.progress(record, processed);
+                }
             }
         }
         channel.send(MsgType::Complete);
@@ -611,7 +714,7 @@ TransferRecord TransferManager::sendClipboard(const DeviceInfo& peer, const std:
     record.total_bytes = text.size();
     try {
         if (text.size() > chunkSize) throw std::runtime_error("剪贴板文本超过 256 KiB");
-        auto channel = impl_->open(peer, cancel);
+        auto channel = impl_->open(peer, FileTransport::Tcp, cancel);
         Bytes payload;
         if (!text.empty()) {
             Chunk chunk;

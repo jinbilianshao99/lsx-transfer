@@ -12,6 +12,8 @@ class HistoryView;
 class TransferPanel;
 class QAction;
 class QSystemTrayIcon;
+class QFrame;
+class QLabel;
 
 class MainWindow : public QMainWindow {
 public:
@@ -20,6 +22,7 @@ public:
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
     void dropEvent(QDropEvent* event) override;
 
 private:
@@ -31,6 +34,9 @@ private:
     void startServices();
     void stopServices();
     void editSettings();
+    void addDirectPeer();
+    void showLocalAddresses();
+    void setDragActive(bool active);
     void chooseFiles();
     void sendFiles(const QStringList& paths);
     void sendClipboard();
@@ -53,6 +59,15 @@ private:
     TransferPanel* transfers_ = nullptr;
     HistoryView* historyView_ = nullptr;
     QSystemTrayIcon* tray_ = nullptr;
+    QLabel* hostCaption_ = nullptr;
+    QLabel* deviceCount_ = nullptr;
+    QLabel* emptyDevices_ = nullptr;
+    QLabel* peerTitle_ = nullptr;
+    QLabel* peerAddress_ = nullptr;
+    QLabel* modeLabel_ = nullptr;
+    QLabel* emptyQueue_ = nullptr;
+    QLabel* connectionStatus_ = nullptr;
+    QFrame* peerCard_ = nullptr;
     QAction* filesAction_ = nullptr;
     QAction* clipboardAction_ = nullptr;
     std::shared_ptr<std::atomic<bool>> serviceToken_;

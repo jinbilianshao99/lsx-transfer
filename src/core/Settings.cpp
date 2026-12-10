@@ -115,6 +115,9 @@ Settings Settings::load(const fs::path& path)
     if (compression != "deflate" && compression != "gzip")
         throw std::runtime_error("压缩格式必须为 deflate 或 gzip");
     settings.transfer.gzip = compression == "gzip";
+    const auto mode = cfg.getString("transfer", "transport", "tcp");
+    if (mode != "tcp" && mode != "hruft") throw std::runtime_error("传输模式必须为 tcp 或 hruft");
+    settings.transfer.transport = mode == "hruft" ? FileTransport::Hruft : FileTransport::Tcp;
     settings.transfer.encrypt = cfg.getBool("security", "require_encryption", true);
     const auto key = cfg.getString("security", "shared_key_b64");
     if (!key.empty()) settings.transfer.key = keyFromBase64(key);
@@ -144,6 +147,7 @@ void Settings::save(const fs::path& path) const
     cfg.set("transfer", "chunk_size", static_cast<std::int64_t>(transfer.block_size));
     cfg.set("transfer", "max_parallel", static_cast<std::int64_t>(transfer.max_parallel));
     cfg.set("transfer", "auto_accept", auto_accept);
+    cfg.set("transfer", "transport", std::string(transfer.transport == FileTransport::Hruft ? "hruft" : "tcp"));
     cfg.set("transfer", "compression", std::string(transfer.gzip ? "gzip" : "deflate"));
     cfg.set("transfer", "destination", escapeConfigValue(destination.u8string()));
     cfg.set("security", "require_encryption", transfer.encrypt);

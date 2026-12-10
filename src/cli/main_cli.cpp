@@ -163,7 +163,8 @@ int run(const std::vector<std::string>& args)
         receiver.listen(settings.destination);
         Discovery discovery;
         discovery.start(settings.device, [](const DeviceInfo&) {});
-        std::cout << "Listening " << receiver.port() << std::endl;
+        std::cout << "Listening " << receiver.port() << (receiver.weakListening() ? " TCP/UDT" : " TCP")
+                  << std::endl;
         waitForSignal();
         return 0;
     }
