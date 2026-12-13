@@ -385,6 +385,50 @@ LSX_TEST(Transfer, ChangedSourceNeedsNewManifest)
     LSX_EXPECT_TRUE(fixture.result(file).empty());
 }
 
+LSX_TEST(Transfer, SelectionMatchesFlatManifestRules)
+{
+    Fixture fixture;
+    const auto first = fixture.create("alpha/report.txt", 3);
+    const auto second = fixture.create("beta/Report.TXT", 4);
+    // Names alone are enough to validate a preview. No file reads or connection.
+    checkFileSelection({first, fixture.root / "new.txt"});
+    std::string reason;
+    try {
+        checkFileSelection({first, second});
+    } catch (const std::runtime_error& error) {
+        reason = error.what();
+    }
+    LSX_EXPECT_TRUE(reason.find("同名") != std::string::npos);
+    TransferManager sender(fixture.sendDevice, fixture.options);
+    const auto rejected = sender.sendFiles(fixture.recvDevice, {first, second});
+    LSX_EXPECT_EQ(rejected.status, "failed");
+    LSX_EXPECT_EQ(rejected.error, reason);
+    LSX_EXPECT_TRUE(rejected.transfer_id.empty());
+    LSX_EXPECT_EQ(rejected.file_count, 2u);
+    LSX_EXPECT_TRUE(!fs::exists(fixture.inbox));
+}
+
+LSX_TEST(Transfer, EmptyBatchMembersAndRepeat)
+{
+    Fixture fixture;
+    std::vector<fs::path> paths;
+    for (int i = 0; i < 64; ++i) paths.push_back(fixture.create("empty-" + std::to_string(i), 0));
+    TransferManager receiver(fixture.recvDevice, fixture.options, acceptEverything());
+    receiver.listen(fixture.inbox);
+    fixture.recvDevice.tcp_port = receiver.port();
+    TransferManager sender(fixture.sendDevice, fixture.options);
+    const auto first = sender.sendFiles(fixture.recvDevice, paths);
+    LSX_EXPECT_EQ(first.status, "ok");
+    LSX_EXPECT_EQ(first.total_bytes, 0u);
+    LSX_EXPECT_EQ(first.file_count, paths.size());
+    const auto repeated = sender.sendFiles(fixture.recvDevice, paths);
+    receiver.stop();
+    LSX_EXPECT_EQ(repeated.status, "ok");
+    LSX_EXPECT_EQ(repeated.transfer_id, first.transfer_id);
+    for (const auto& path : paths)
+        LSX_EXPECT_EQ(fs::file_size(fixture.inbox / first.transfer_id / path.filename()), 0u);
+}
+
 #ifdef LSX_TRANSFER_WITH_UDT
 LSX_TEST(Transfer, HruftFilesAndResume)
 {

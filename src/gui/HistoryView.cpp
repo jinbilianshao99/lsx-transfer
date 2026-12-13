@@ -22,19 +22,28 @@ HistoryView::HistoryView(QWidget* parent) : QTableWidget(0, 5, parent)
 
 void HistoryView::updateHistory(const std::vector<TransferRecord>& records)
 {
-    setRowCount(static_cast<int>(records.size()));
+    if (static_cast<int>(records.size()) != rowCount()) setRowCount(static_cast<int>(records.size()));
+    const QLocale locale;
     int row = 0;
     for (const auto& record : records) {
         const QStringList columns{
             QDateTime::fromMSecsSinceEpoch(record.started_at).toString("yyyy-MM-dd HH:mm"),
             record.direction == "send" ? tr("发送") : tr("接收"),
             QString::fromStdString(record.peer_name),
-            QLocale().formattedDataSize(static_cast<qint64>(record.total_bytes)),
+            locale.formattedDataSize(static_cast<qint64>(record.total_bytes)),
             transferStatus(record.status)};
         for (int column = 0; column < columns.size(); ++column) {
-            auto item = std::make_unique<QTableWidgetItem>(columns[column]);
-            if (column == 4) item->setToolTip(QString::fromStdString(record.error));
-            setItem(row, column, item.release());
+            auto* cell = item(row, column);
+            if (!cell) {
+                cell = new QTableWidgetItem(columns[column]);
+                setItem(row, column, cell);
+            } else if (cell->text() != columns[column]) {
+                cell->setText(columns[column]);
+            }
+            if (column == 4) {
+                const auto error = QString::fromStdString(record.error);
+                if (cell->toolTip() != error) cell->setToolTip(error);
+            }
         }
         ++row;
     }

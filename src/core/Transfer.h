@@ -11,6 +11,10 @@ namespace lsx::transfer {
 enum class FileTransport { Tcp, Hruft };
 bool hruftAvailable();
 
+// 仅检查清单名称、同名冲突、数量和帧预算，不读取文件内容。
+// 与 sendFiles 共用规则，失败时抛出 std::runtime_error；成功不代表文件可读。
+void checkFileSelection(const std::vector<std::filesystem::path>& paths);
+
 struct TransferOptions {
     Bytes key;
     bool encrypt = true;

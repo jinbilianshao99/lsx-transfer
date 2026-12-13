@@ -46,17 +46,21 @@ constexpr std::size_t varintSize(std::size_t value)
     return size;
 }
 
-Bytes frameBytes(MsgType type, const Bytes& payload, std::size_t extraCapacity)
+Bytes frameBytes(MsgType type, const Bytes& payload, std::size_t extraCapacity,
+                 const Bytes* tag = nullptr)
 {
-    if (!validType(type) || payload.size() > maxFrameSize)
+    const auto tagBytes = tag ? frameTagSize : 0;
+    if (!validType(type) || payload.size() > maxFrameSize - tagBytes ||
+        (tag && tag->size() != frameTagSize))
         throw std::runtime_error("无效的帧类型或长度");
     Bytes result;
-    result.reserve(frameHeaderSize + payload.size() + extraCapacity);
+    const auto length = static_cast<std::uint32_t>(payload.size() + tagBytes);
+    result.reserve(frameHeaderSize + length + extraCapacity);
     result.push_back(static_cast<std::uint8_t>(type));
-    const auto length = static_cast<std::uint32_t>(payload.size());
     for (unsigned i = 0; i < 4; ++i)
         result.push_back(static_cast<std::uint8_t>(length >> (8 * i)));
     result.insert(result.end(), payload.begin(), payload.end());
+    if (tag) result.insert(result.end(), tag->begin(), tag->end());
     return result;
 }
 } // namespace
@@ -133,8 +137,17 @@ bool decode(const Bytes& input, DeviceInfo& out)
 
 Bytes encode(const Offer& value)
 {
-    BinaryWriter w;
-    w.writeString(value.transfer_id);
+    return encodeOfferWithId(value, value.transfer_id);
+}
+
+Bytes encodeOfferWithId(const Offer& value, const std::string& id)
+{
+    const auto fieldSize = [](std::size_t n) { return varintSize(n) + n; };
+    auto size = fieldSize(id.size()) + varintSize(value.files.size()) + sizeof(value.total_bytes);
+    for (const auto& file : value.files)
+        size += fieldSize(file.rel_path.size()) + sizeof(file.size) + fieldSize(file.sha256.size());
+    BinaryWriter w(size);
+    w.writeString(id);
     w.writeVarint(value.files.size());
     for (const auto& file : value.files) {
         w.writeString(file.rel_path);
@@ -171,15 +184,21 @@ Bytes encode(const Chunk& value)
 {
     const auto fieldSize = [](std::size_t n) { return varintSize(n) + n; };
     BinaryWriter w(fieldSize(value.transfer_id.size()) + fieldSize(value.rel_path.size()) +
-                   sizeof(value.offset) + sizeof(value.raw_size) + 1 + fieldSize(value.payload.size()));
+                   sizeof(value.offset) + sizeof(value.raw_size) + 1 + varintSize(value.payload.size()));
     w.writeString(value.transfer_id);
     w.writeString(value.rel_path);
     w.writeU64(value.offset);
     w.writeU32(value.raw_size);
     w.writeU8((value.compressed ? 1 : 0) | (value.encrypted ? 2 : 0) | (value.gzip ? 4 : 0));
-    if (value.payload.empty()) w.writeVarint(0);
-    else w.writeBytes(value.payload);
-    return w.data();
+    // liblsx 0.8 returns its writer buffer by const reference. Only stage the header
+    // there; copy the (potentially 256 KiB) payload once into the final vector.
+    w.writeVarint(value.payload.size());
+    const auto& header = w.data();
+    Bytes result;
+    result.reserve(header.size() + value.payload.size());
+    result.insert(result.end(), header.begin(), header.end());
+    result.insert(result.end(), value.payload.begin(), value.payload.end());
+    return result;
 }
 
 bool decode(const Bytes& input, Chunk& out)
@@ -204,7 +223,7 @@ bool decode(const Bytes& input, Chunk& out)
 
 Bytes encode(const OfferAck& value)
 {
-    BinaryWriter w;
+    BinaryWriter w(varintSize(value.offsets.size()) + value.offsets.size() * sizeof(std::uint64_t));
     w.writeVarint(value.offsets.size());
     for (auto offset : value.offsets) w.writeU64(offset);
     return w.data();
@@ -225,7 +244,7 @@ bool decode(const Bytes& input, OfferAck& out)
 
 Bytes encode(const ChunkAck& value)
 {
-    BinaryWriter w;
+    BinaryWriter w(sizeof(value.next));
     w.writeU64(value.next);
     return w.data();
 }
@@ -242,6 +261,11 @@ bool decode(const Bytes& input, ChunkAck& out)
 Bytes encodeFrame(MsgType type, const Bytes& payload)
 {
     return frameBytes(type, payload, 0);
+}
+
+Bytes encodeTaggedFrame(MsgType type, const Bytes& payload, const Bytes& tag)
+{
+    return frameBytes(type, payload, 0, &tag);
 }
 
 Bytes frameMacInput(MsgType type, const Bytes& payload, std::uint64_t sequence)

@@ -2,6 +2,7 @@
 #include "core/FilePath.h"
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <mutex>
 #include <stdexcept>
 
@@ -15,12 +16,32 @@ void check(int code, sqlite3* db)
     if (code != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
 }
 
-Statement prepare(sqlite3* db, const char* sql)
-{
-    sqlite3_stmt* raw = nullptr;
-    check(sqlite3_prepare_v2(db, sql, -1, &raw, nullptr), db);
-    return Statement(raw, sqlite3_finalize);
-}
+// 两个固定语句随连接缓存。调用方持有 Db::mutex，析构时无论读写是否
+// 成功都结束当前执行并释放绑定值，不把游标/错误/文本带到下次操作。
+class ScopedStatement {
+public:
+    ScopedStatement(sqlite3* db, Statement& cached, const char* sql)
+    {
+        if (!cached) {
+            sqlite3_stmt* raw = nullptr;
+            check(sqlite3_prepare_v2(db, sql, -1, &raw, nullptr), db);
+            cached.reset(raw);
+        }
+        stmt_ = cached.get();
+    }
+    ScopedStatement(const ScopedStatement&) = delete;
+    ScopedStatement& operator=(const ScopedStatement&) = delete;
+    ~ScopedStatement()
+    {
+        // sqlite3_reset 返回上一次 step 的结果，调用方已经检查过。
+        sqlite3_reset(stmt_);
+        sqlite3_clear_bindings(stmt_);
+    }
+    sqlite3_stmt* get() const { return stmt_; }
+
+private:
+    sqlite3_stmt* stmt_;
+};
 
 std::string text(sqlite3_stmt* stmt, int column)
 {
@@ -36,12 +57,17 @@ struct History::Db {
     sqlite3* open();
     std::filesystem::path path;
     Connection connection{nullptr, sqlite3_close};
+    // 成员按声明逆序析构：先 finalize 语句，再关闭连接。
+    Statement insert{nullptr, sqlite3_finalize};
+    Statement recent{nullptr, sqlite3_finalize};
     mutable std::mutex mutex;
 };
 
 History::History(const std::filesystem::path& path, Deferred) : db_(std::make_unique<Db>())
 {
-    db_->path = path;
+    // 延迟的是打开，不是解析相对路径。保留 SQLite 的临时和内存库语义。
+    db_->path = path.empty() || path == ":memory:" || path.is_absolute()
+        ? path : std::filesystem::absolute(path);
 }
 
 History::History(const std::filesystem::path& path) : History(path, Deferred{})
@@ -94,7 +120,7 @@ void History::add(const TransferRecord& record)
 {
     std::lock_guard<std::mutex> lock(db_->mutex);
     auto* db = db_->open();
-    auto stmt = prepare(db, R"SQL(
+    ScopedStatement stmt(db, db_->insert, R"SQL(
         INSERT INTO transfers (id, direction, peer_name, peer_ip, file_count, total_bytes,
                                status, error, started_at, finished_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -118,9 +144,10 @@ void History::add(const TransferRecord& record)
 
 std::vector<TransferRecord> History::list(unsigned limit) const
 {
+    if (limit == 0) return {};
     std::lock_guard<std::mutex> lock(db_->mutex);
     auto* db = db_->open();
-    auto stmt = prepare(db, R"SQL(
+    ScopedStatement stmt(db, db_->recent, R"SQL(
         SELECT id, direction, peer_name, peer_ip, file_count, total_bytes,
                status, error, started_at, finished_at
         FROM transfers ORDER BY started_at DESC, id DESC LIMIT ?
@@ -129,6 +156,8 @@ std::vector<TransferRecord> History::list(unsigned limit) const
     std::vector<TransferRecord> records;
     int code;
     while ((code = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        // 仅为确有结果的常用首屏预留空间，不能按任意调用者的 limit 直接分配。
+        if (records.empty()) records.reserve(std::min(limit, 100u));
         auto* row = stmt.get();
         auto& record = records.emplace_back();
         record.id = text(row, 0);

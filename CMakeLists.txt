@@ -52,6 +52,18 @@ if(ENABLE_HRUFT)
     target_link_libraries(lsx_transfer_core PRIVATE udt_static)
 endif()
 
+if(LSX_RELEASE_CHECKS)
+    # Check both source trees before compiling either dependency, including when
+    # only a leaf target is requested and CMake does not rerun configuration.
+    if(WIN32)
+        add_dependencies(liblsx lsx-release-guard)
+    else()
+        add_dependencies(lsx_static lsx-release-guard)
+    endif()
+    add_dependencies(udt_static lsx-release-guard)
+    add_dependencies(lsx_transfer_core lsx-release-guard)
+endif()
+
 add_executable(lsx-transfer-cli src/cli/main_cli.cpp)
 target_compile_definitions(lsx-transfer-cli PRIVATE LSX_TRANSFER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(lsx-transfer-cli PRIVATE lsx_transfer_core)
@@ -63,11 +75,13 @@ if(BUILD_TESTING)
     target_link_libraries(lsx-transfer-tests PRIVATE lsx_transfer_core)
     add_test(NAME protocol COMMAND lsx-transfer-tests test_protocol.cpp)
     add_test(NAME crypto COMMAND lsx-transfer-tests test_crypto_roundtrip.cpp)
-    add_test(NAME transfer COMMAND lsx-transfer-tests test_transfer_loopback.cpp
-        --exclude=Transfer.HruftFilesAndResume)
     if(ENABLE_HRUFT)
+        add_test(NAME transfer COMMAND lsx-transfer-tests test_transfer_loopback.cpp
+            --exclude=Transfer.HruftFilesAndResume)
         add_test(NAME hruft COMMAND lsx-transfer-tests Transfer.HruftFilesAndResume)
         set_tests_properties(hruft PROPERTIES TIMEOUT 120 LABELS "loopback;hruft")
+    else()
+        add_test(NAME transfer COMMAND lsx-transfer-tests test_transfer_loopback.cpp)
     endif()
     add_test(NAME network COMMAND lsx-transfer-tests test_network.cpp)
     set_tests_properties(network PROPERTIES TIMEOUT 30 LABELS loopback)
@@ -76,6 +90,8 @@ if(BUILD_TESTING)
         # Runs the built CLI, so a cross-compiled tree cannot execute it.
         add_test(NAME cli_selftest COMMAND lsx-transfer-cli --selftest)
         set_tests_properties(cli_selftest PROPERTIES TIMEOUT 30)
+        add_test(NAME build_contract COMMAND "${CMAKE_COMMAND}" "-DTEST_BINARY=$<TARGET_FILE:lsx-transfer-tests>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_contract.cmake")
         if(LSX_RELEASE_CHECKS OR LSX_ENABLE_LAN_TEST)
             find_package(Python3 REQUIRED COMPONENTS Interpreter)
         else()
@@ -153,7 +169,7 @@ get_property(registered_tests DIRECTORY PROPERTY TESTS)
 if(LSX_RELEASE_CHECKS)
     set(required_tests protocol crypto network transfer history hruft gui package_manifest)
     if(NOT CMAKE_CROSSCOMPILING)
-        list(APPEND required_tests cli cli_selftest)
+        list(APPEND required_tests cli build_contract cli_selftest)
     endif()
     foreach(entry IN LISTS required_tests)
         if(NOT entry IN_LIST registered_tests)
@@ -164,7 +180,7 @@ endif()
 set(features "GUI=${BUILD_GUI};HRUFT=${ENABLE_HRUFT};TESTING=${BUILD_TESTING};LAN_TEST=${LSX_ENABLE_LAN_TEST}")
 message(STATUS "lsx-transfer: ${features}; release checks=${LSX_RELEASE_CHECKS}")
 message(STATUS "Registered tests: ${registered_tests}")
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-manifest.txt"
+string(CONCAT build_info
     "lsx-transfer=${PROJECT_VERSION}
 release_checks=${LSX_RELEASE_CHECKS}
 "
@@ -183,3 +199,18 @@ OpenSSL=${OPENSSL_VERSION}
 "
     "SQLite=${sqlite_source}
 ${sqlite_hashes}")
+
+# Keep the timestamp unchanged when configuration is unchanged.
+set(manifest "${CMAKE_CURRENT_BINARY_DIR}/build-manifest.txt")
+file(GENERATE OUTPUT "${manifest}" CONTENT "${build_info}")
+if(LSX_RELEASE_CHECKS AND WIN32)
+    set(receipt_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildReceipt.cmake")
+    foreach(program IN ITEMS lsx-transfer lsx-transfer-cli)
+        set_property(TARGET ${program} APPEND PROPERTY LINK_DEPENDS "${manifest}" "${receipt_script}")
+        add_custom_command(TARGET ${program} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" "-DBINARY=$<TARGET_FILE:${program}>"
+                "-DMANIFEST=${manifest}" -P "${receipt_script}"
+            COMMENT "Recording Windows release binary and build manifest digests"
+            VERBATIM)
+    endforeach()
+endif()

@@ -52,14 +52,40 @@ void writeClipboard(const std::string& text, bool framed)
     flushOutput("剪贴板文本写入标准输出失败");
 }
 
+// A short iostream read can set eofbit for both EOF and an underlying read
+// error. Only clean EOF may deliver a zero-length (or shorter) clipboard.
+std::string readClipboard()
+{
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1)
+        throw std::runtime_error("无法设置标准输入为二进制模式");
+#endif
+    std::string text;
+    char block[8192];
+    while (text.size() <= chunkSize) {
+        const auto requested = (std::min)(sizeof(block), chunkSize + 1 - text.size());
+        const auto received = std::fread(block, 1, requested, stdin);
+        if (std::ferror(stdin) || (received != requested && !std::feof(stdin)))
+            throw std::runtime_error("读取剪贴板文本失败");
+        text.append(block, received);
+        if (received != requested) break;
+    }
+    return text;
+}
+
+// Only these fixed usage messages may bypass JSON-mode error redaction.
+struct UsageError : std::runtime_error {
+    explicit UsageError(const char* message) : std::runtime_error(message) {}
+};
+
 std::uint16_t parsePort(const std::string& text)
 {
     if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos || text.size() > 5)
-        throw std::runtime_error("端口必须在 1–65535 之间");
+        throw UsageError("端口必须在 1–65535 之间");
     std::size_t end = 0;
     const auto value = std::stoul(text, &end);
     if (end != text.size() || value == 0 || value > 65535)
-        throw std::runtime_error("端口必须在 1–65535 之间");
+        throw UsageError("端口必须在 1–65535 之间");
     return static_cast<std::uint16_t>(value);
 }
 
@@ -113,7 +139,7 @@ struct SendResult {
             throw std::runtime_error("--json 仅支持 --send 或 --clipboard，文件名请放在 -- 之后");
         json = true;
         clipboard = args.front() == "--clipboard";
-        if (count != 1) throw std::runtime_error("--json 只能指定一次");
+        if (count != 1) throw UsageError("--json 只能指定一次");
     }
 
     int finish(const TransferRecord& record)
@@ -162,17 +188,19 @@ Arguments validate(const std::string& command, const std::vector<std::string>& a
     } else if (command == "--send" || command == "--clipboard") {
         if (args.size() < 3 || (command == "--clipboard" && args.size() != 3) ||
             !Discovery::isPeerAddress(args[1]))
-            throw std::runtime_error("请指定有效的对端 IPv4 地址和端口");
+            throw UsageError("请指定有效的对端 IPv4 地址和端口");
         result.port = parsePort(args[2]);
         if (command == "--send") {
             const bool literal = args.size() > 3 && args[3] == "--";
-            for (std::size_t i = literal ? 4 : 3; i < args.size(); ++i) {
+            const std::size_t first = literal ? 4 : 3;
+            if (args.size() == first || args.size() - first > maxFiles)
+                throw UsageError("--send IP PORT [--json] [--] FILE...");
+            result.files.reserve(args.size() - first);
+            for (std::size_t i = first; i < args.size(); ++i) {
                 if (args[i].empty() || (!literal && args[i].front() == '-'))
-                    throw std::runtime_error("以 - 开头的文件名请放在 -- 之后");
+                    throw UsageError("文件名不能为空，以 - 开头的文件名请放在 -- 之后");
                 result.files.push_back(fs::u8path(args[i]));
             }
-            if (result.files.empty() || result.files.size() > maxFiles)
-                throw std::runtime_error("--send IP PORT [--json] [--] FILE...");
         }
     } else if (command == "--discover") {
         if (args.size() > 3 || (args.size() > 1 &&
@@ -241,8 +269,13 @@ int run(const std::vector<std::string>& args, SendResult& result)
         if (command == "--generate-key") {
             settings.transfer.key = randomBytes(32);
         } else {
-            std::string key;
-            if (!std::getline(std::cin, key)) throw std::runtime_error("读取共享密钥失败");
+            // A 32-byte key is 44 Base64 characters; allow CR before LF.
+            // Preserve embedded NULs so the canonical decoder can reject them.
+            char line[44 + 2];
+            if (!std::cin.getline(line, sizeof(line)) || std::ferror(stdin))
+                throw std::runtime_error("读取共享密钥失败，请输入 44 字符的标准 Base64");
+            const auto length = std::cin.gcount() - (std::cin.eof() ? 0 : 1);
+            std::string key(line, static_cast<std::size_t>(length));
             if (!key.empty() && key.back() == '\r') key.pop_back();
             settings.transfer.key = keyFromBase64(key);
         }
@@ -260,6 +293,8 @@ int run(const std::vector<std::string>& args, SendResult& result)
         if (options.port == Discovery::kDiscoveryPort)
             throw std::runtime_error("UDP 45678 用于设备发现，请改用 TCP 或指定其他传输端口");
     }
+    if (command != "--history" && settings.transfer.key.empty())
+        throw std::runtime_error("请先用 --generate-key 或 --set-key 配置共享密钥");
     History history(settings.history_path);
     if (command == "--history") {
         for (const auto& record : history.list()) {
@@ -270,21 +305,36 @@ int run(const std::vector<std::string>& args, SendResult& result)
         return 0;
     }
 
-    if (settings.transfer.key.empty())
-        throw std::runtime_error("请先用 --generate-key 或 --set-key 配置共享密钥");
     std::mutex output;
     std::atomic<bool> outputFailed{false};
     TransferCallbacks callbacks;
+    auto nextProgress = (std::chrono::steady_clock::time_point::min)();
     callbacks.progress = [&](const TransferRecord& record, std::uint64_t progress) {
         std::lock_guard<std::mutex> lock(output);
-        std::cerr << record.direction << ' ' << progress << '/' << record.total_bytes << '\n';
+        // Scripts need a final result, not an unbuffered write for every ACK.
+        // Keep the first and final samples and the legacy progress cadence.
+        if (result.json && progress < record.total_bytes) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < nextProgress) return;
+            nextProgress = now + std::chrono::milliseconds(100);
+        }
+        std::fprintf(stderr, "%s %llu/%llu\n", record.direction.c_str(),
+                     static_cast<unsigned long long>(progress),
+                     static_cast<unsigned long long>(record.total_bytes));
+        std::fflush(stderr);
     };
     callbacks.finished = [&](const TransferRecord& record) {
-        history.add(record);
+        bool saved = true;
+        try {
+            history.add(record);
+        } catch (...) {
+            saved = false; // Persistence is separate from the peer's confirmation.
+        }
         std::lock_guard<std::mutex> lock(output);
         std::cerr << record.direction << ' ' << record.status;
         if (!result.json && !record.error.empty()) std::cerr << " " << record.error;
         std::cerr << '\n';
+        if (!saved) std::cerr << "历史记录写入失败，不影响上述传输结果\n";
     };
     callbacks.clipboard = [&](const DeviceInfo&, const std::string& text) {
         std::lock_guard<std::mutex> lock(output);
@@ -348,17 +398,7 @@ int run(const std::vector<std::string>& args, SendResult& result)
     TransferManager sender(settings.device, settings.transfer, callbacks);
     if (command == "--send")
         return result.finish(sender.sendFiles(peer, options.files));
-#ifdef _WIN32
-    if (_setmode(_fileno(stdin), _O_BINARY) == -1)
-        throw std::runtime_error("无法设置标准输入为二进制模式");
-#endif
-    std::string text;
-    text.resize(chunkSize + 1);
-    std::cin.read(text.data(), text.size());
-    if (std::cin.bad() || (std::cin.fail() && !std::cin.eof()))
-        throw std::runtime_error("读取剪贴板文本失败");
-    text.resize(static_cast<std::size_t>(std::cin.gcount()));
-    return result.finish(sender.sendClipboard(peer, text));
+    return result.finish(sender.sendClipboard(peer, readClipboard()));
 }
 
 } // namespace
@@ -377,6 +417,7 @@ int main(int argc, char** argv)
 #endif
         std::cerr.tie(nullptr); // Background diagnostics must not flush a concurrent clipboard write.
         std::vector<std::string> args;
+        if (argc > 1) args.reserve(static_cast<std::size_t>(argc - 1));
         for (int i = 1; i < argc; ++i) {
 #ifdef _WIN32
             args.push_back(fs::path(argv[i]).u8string());
@@ -389,10 +430,12 @@ int main(int argc, char** argv)
         try {
             result.parseFlag(args);
             code = run(args, result);
+        } catch (const UsageError& error) {
+            std::cerr << error.what() << '\n';
         } catch (const std::exception&) {
             if (!result.json) throw;
             std::cerr << (result.status == "invalid_arguments"
-                         ? "发送参数无效，--json 只能指定一次，使用 --help 查看用法\n"
+                         ? "发送参数无效，使用 --help 查看用法\n"
                          : "发送准备失败，请检查配置、共享密钥、传输模式和输入\n");
         }
         if (result.json) {

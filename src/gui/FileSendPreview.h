@@ -1,27 +1,28 @@
 #pragma once
 
 #include "core/FilePath.h"
-#include "core/Protocol.h"
+#include "core/Transfer.h"
 
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFutureWatcher>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLocale>
+#include <QPromise>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QThreadPool>
-#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
+#include <exception>
 #include <filesystem>
-#include <future>
 #include <limits>
 #include <memory>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 // Private to MainWindow. The transfer core still opens, hashes and validates the
@@ -32,7 +33,7 @@ public:
 
     FileSendPreview(const lsx::transfer::DeviceInfo& target,
                     std::shared_ptr<const Paths> files, QWidget* parent)
-        : QDialog(parent)
+        : QDialog(parent), files_(files)
     {
         setObjectName("fileSendPreview");
         setWindowTitle(tr("确认发送文件"));
@@ -86,32 +87,47 @@ public:
         send_->setText(tr("确认发送"));
         send_->setAutoDefault(false);
         send_->setEnabled(false);
-        connect(buttons, &QDialogButtonBox::accepted, this, [this] {
-            if (send_->isEnabled()) accept();
-        });
+        connect(buttons, &QDialogButtonBox::accepted, this, &FileSendPreview::accept);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         layout->addWidget(buttons);
 
-        // A slow mount must not freeze the dialog. The pool task retains only
-        // immutable paths and a cancellation flag, never a widget or MainWindow.
-        auto task = std::make_shared<std::packaged_task<Summary()>>(
-            [files, cancel = cancelled_] { return inspect(*files, *cancel); });
-        result_ = task->get_future();
-        auto* timer = new QTimer(this);
-        connect(timer, &QTimer::timeout, this, [this, timer] {
-            if (result_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-            timer->stop();
+        connect(&watcher_, &QFutureWatcher<Summary>::finished, this, [this] {
+            if (watcher_.isCanceled()) {
+                note_->setText(tr("无法读取文件信息，请取消并重新选择。"));
+                return;
+            }
             try {
-                display(result_.get());
-            } catch (const std::exception&) {
+                // Only one consumer; move the stamps instead of copying a large batch on the UI thread.
+                auto value = watcher_.future().takeResult();
+                if (confirming_ && !value.invalid && value.error.isEmpty() &&
+                    value.stamps == stamps_) {
+                    QDialog::accept();
+                    return;
+                }
+                display(value);
+                if (confirming_ && send_->isEnabled())
+                    note_->setText(tr("文件大小或修改时间已变化，已刷新预览。请核对后再次确认发送。"));
+                stamps_ = std::move(value.stamps);
+            } catch (...) {
                 summary_->setText(tr("无法读取文件信息，请取消并重新选择。"));
             }
         });
-        QThreadPool::globalInstance()->start([task] { (*task)(); });
-        timer->start(35);
+        inspectAsync();
     }
 
-    ~FileSendPreview() override { *cancelled_ = true; }
+    ~FileSendPreview() override
+    {
+        if (watcher_.isRunning()) watcher_.cancel();
+    }
+
+    void accept() override
+    {
+        if (!send_->isEnabled()) return;
+        send_->setEnabled(false);
+        confirming_ = true;
+        note_->setText(tr("正在复核文件信息，仍可取消…"));
+        inspectAsync();
+    }
 
 private:
     static constexpr std::size_t rowLimit = 12;
@@ -120,8 +136,11 @@ private:
         qint64 size = 0;
         Issue issue = Issue::None;
     };
+    using Stamp = std::pair<qint64, std::filesystem::file_time_type>;
     struct Summary {
         std::array<Entry, rowLimit> rows{};
+        std::vector<Stamp> stamps;
+        QString error;
         std::size_t count = 0, invalid = 0;
         qint64 bytes = 0;
         std::filesystem::path firstInvalid;
@@ -134,12 +153,32 @@ private:
         return QString::fromStdString((name.empty() ? path : name).u8string());
     }
 
-    static Summary inspect(const Paths& files, const std::atomic<bool>& cancelled)
+    void inspectAsync()
+    {
+        // Queued work holds no widgets or strong path references. Cancellation
+        // never waits on a slow filesystem call. Only the GUI receives finished.
+        auto promise = std::make_shared<QPromise<Summary>>();
+        promise->start();
+        watcher_.setFuture(promise->future());
+        QThreadPool::globalInstance()->start(
+            [promise, paths = std::weak_ptr<const Paths>(files_), confirming = confirming_] {
+                try {
+                    if (const auto files = paths.lock(); files && !promise->isCanceled())
+                        promise->addResult(inspect(*files, *promise, confirming));
+                } catch (...) {
+                    promise->setException(std::current_exception());
+                }
+                promise->finish();
+            });
+    }
+
+    static Summary inspect(const Paths& files, const QPromise<Summary>& promise, bool confirming)
     {
         namespace fs = std::filesystem;
         Summary value;
+        value.stamps.reserve(files.size());
         for (const auto& path : files) {
-            if (cancelled) break;
+            if (promise.isCanceled()) return {};
             Entry entry;
             const auto source = lsx::transfer::ioPath(path);
             std::error_code error;
@@ -149,12 +188,15 @@ private:
             else if (!fs::is_regular_file(status)) entry.issue = Issue::NotFile;
             else {
                 const auto size = fs::file_size(source, error);
+                fs::file_time_type modified;
+                if (!error) modified = fs::last_write_time(source, error);
                 if (error) entry.issue = Issue::Unavailable;
                 else if (size > static_cast<std::uintmax_t>((std::numeric_limits<qint64>::max)() - value.bytes))
                     entry.issue = Issue::TooLarge;
                 else {
                     entry.size = static_cast<qint64>(size);
                     value.bytes += entry.size;
+                    value.stamps.emplace_back(entry.size, modified);
                 }
             }
             if (entry.issue != Issue::None) {
@@ -166,6 +208,15 @@ private:
             }
             if (value.count < rowLimit) value.rows[value.count] = entry;
             ++value.count;
+        }
+        // Names cannot change in this immutable selection. Use the same rules
+        // as TransferManager, without duplicating protocol constraints here.
+        if (!confirming && !value.invalid && !promise.isCanceled()) {
+            try {
+                lsx::transfer::checkFileSelection(files);
+            } catch (const std::runtime_error& error) {
+                value.error = QString::fromUtf8(error.what());
+            }
         }
         return value;
     }
@@ -199,6 +250,10 @@ private:
             return;
         }
         summary_->setText(tr("%1 个文件 · 总大小 %2").arg(value.count).arg(locale.formattedDataSize(value.bytes)));
+        if (!value.error.isEmpty()) {
+            note_->setText(tr("不能发送此批次：") + value.error);
+            return;
+        }
         send_->setEnabled(true);
     }
 
@@ -206,6 +261,8 @@ private:
     QLabel* note_ = nullptr;
     QTableWidget* list_ = nullptr;
     QPushButton* send_ = nullptr;
-    std::shared_ptr<std::atomic<bool>> cancelled_ = std::make_shared<std::atomic<bool>>(false);
-    std::future<Summary> result_;
+    std::shared_ptr<const Paths> files_;
+    std::vector<Stamp> stamps_;
+    bool confirming_ = false;
+    QFutureWatcher<Summary> watcher_;
 };

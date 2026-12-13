@@ -117,6 +117,9 @@ void DeviceListWidget::removeExpired()
             ++entry;
             continue;
         }
+        // In SingleSelection mode removing the current row can silently select
+        // its neighbour. Never retarget a subsequent send without a user click.
+        if (entry->second.item == currentItem()) setCurrentRow(-1);
         std::unique_ptr<QListWidgetItem> item(takeItem(row(entry->second.item)));
         entry = devices_.erase(entry);
     }

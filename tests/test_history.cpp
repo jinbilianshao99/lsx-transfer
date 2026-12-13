@@ -38,6 +38,11 @@ struct Temporary {
     }
 };
 
+struct RestoreDirectory {
+    fs::path original = fs::current_path();
+    ~RestoreDirectory() { std::error_code ec; fs::current_path(original, ec); }
+};
+
 template<class Operation>
 void expectError(const std::string& field, Operation operation)
 {
@@ -246,10 +251,7 @@ LSX_TEST(Settings, RelativeToIniAndHome)
     const auto other = t.dir / "different-cwd";
     fs::create_directories(other);
     {
-        struct Restore {
-            fs::path original = fs::current_path();
-            ~Restore() { std::error_code ec; fs::current_path(original, ec); }
-        } restore;
+        RestoreDirectory restore;
         fs::current_path(other);
         const auto reopened = Settings::load(t.config);
         LSX_EXPECT_EQ(settings.destination, reopened.destination);
@@ -325,4 +327,113 @@ LSX_TEST(History, DeepUnicodeConfigAndDatabase)
     const auto records = history.list();
     LSX_EXPECT_EQ(records.size(), 1u);
     LSX_EXPECT_EQ(records.front().id, record.id);
+}
+
+LSX_TEST(History, DeferredPathAndZeroLimit)
+{
+    Temporary t;
+    const auto first = t.dir / "first";
+    const auto other = t.dir / "other";
+    fs::create_directories(first);
+    fs::create_directories(other);
+    RestoreDirectory restore;
+    fs::current_path(first);
+    auto history = History::lazy("history.db");
+    fs::current_path(other);
+    LSX_EXPECT_TRUE(history->list(0).empty());
+    LSX_EXPECT_TRUE(!fs::exists(first / "history.db"));
+    LSX_EXPECT_TRUE(!fs::exists(other / "history.db"));
+    history->add(sampleRecord());
+    LSX_EXPECT_TRUE(fs::exists(first / "history.db"));
+    LSX_EXPECT_TRUE(!fs::exists(other / "history.db"));
+    auto memory = History::lazy(":memory:");
+    memory->add(sampleRecord());
+    LSX_EXPECT_EQ(memory->list().size(), 1u);
+}
+
+LSX_TEST(History, ReuseAfterFailureAndAcrossConnections)
+{
+    Temporary t;
+    History one(t.dir / "shared.db");
+    History two(t.dir / "shared.db");
+    auto record = sampleRecord();
+    record.id = "a";
+    record.error = "第一次写入";
+    one.add(record);
+    LSX_EXPECT_EQ(two.list(1).size(), 1u);
+    bool duplicate = false;
+    try { one.add(record); }
+    catch (const std::runtime_error&) { duplicate = true; }
+    LSX_EXPECT_TRUE(duplicate);
+    record.id = "b";
+    record.error.clear();
+    record.peer_name = "第二个设备";
+    one.add(record);
+    auto page = two.list(10);
+    LSX_EXPECT_EQ(page.size(), 2u);
+    LSX_EXPECT_EQ(page.front().id, "b");
+    LSX_EXPECT_EQ(page.front().peer_name, record.peer_name);
+    LSX_EXPECT_TRUE(page.front().error.empty());
+    LSX_EXPECT_EQ(page.back().error, "第一次写入");
+    record.id = "c";
+    two.add(record);
+    const auto latest = one.list(1);
+    LSX_EXPECT_EQ(latest.size(), 1u);
+    LSX_EXPECT_EQ(latest.front().id, "c");
+    LSX_EXPECT_EQ(two.list(1).size(), 1u);
+}
+
+LSX_TEST(Settings, RejectStaleDeviceIdentity)
+{
+    Temporary t;
+    auto old = Settings::load(t.config);
+    auto replacement = old;
+    replacement.device.device_id = randomId();
+    replacement.save(t.config);
+    const auto preserved = t.read();
+    old.auto_accept = true;
+    expectError("设备 ID", [&] { old.prepare(t.config); });
+    expectError("设备 ID", [&] { old.save(t.config); });
+    LSX_EXPECT_EQ(t.read(), preserved);
+    LSX_EXPECT_TRUE(!Settings::load(t.config).auto_accept);
+}
+
+LSX_TEST(Settings, BooleanValidationBeforeLegacyMigration)
+{
+    Temporary t;
+    t.write("[transfer]\nauto_accept=yees\n");
+    const auto previous = t.read();
+    expectError("transfer.auto_accept", [&] { Settings::load(t.config); });
+    LSX_EXPECT_EQ(t.read(), previous);
+    t.write("[security]\nrequire_encryption=\n");
+    const auto invalid = t.read();
+    expectError("security.require_encryption", [&] { Settings::load(t.config); });
+    LSX_EXPECT_EQ(t.read(), invalid);
+    t.write("[transfer]\nauto_accept=YeS\n[security]\nrequire_encryption=Off\n");
+    const auto migrated = Settings::load(t.config);
+    LSX_EXPECT_TRUE(!migrated.device.device_id.empty());
+    LSX_EXPECT_TRUE(migrated.auto_accept && !migrated.transfer.encrypt);
+    const auto reopened = Settings::load(t.config);
+    LSX_EXPECT_TRUE(reopened.auto_accept && !reopened.transfer.encrypt);
+}
+
+LSX_TEST(Settings, NoopRetainsTextAndRefreshesSnapshot)
+{
+    Temporary t;
+    t.write("; 手工配置\n[device]\nid=test\nname=初始\n[history]\ndb_path=history.db\n");
+    const auto original = t.read();
+    auto settings = Settings::load(t.config);
+    settings = settings.prepare(t.config);
+    settings.save(t.config);
+    LSX_EXPECT_EQ(t.read(), original);
+
+    t.write("; 新注释\n[device]\nid=test\nname=另一实例\n[history]\ndb_path=history.db\n");
+    const auto updated = t.read();
+    settings.save(t.config);
+    LSX_EXPECT_EQ(t.read(), updated);
+    LSX_EXPECT_EQ(settings.device.name, "另一实例");
+    // 新值已成为本对象的基准；接下来真实编辑该字段不应误报冲突。
+    settings.device.name = "最终名称";
+    settings.save(t.config);
+    LSX_EXPECT_EQ(Settings::load(t.config).device.name, "最终名称");
 }

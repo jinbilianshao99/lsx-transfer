@@ -1,24 +1,5 @@
 # Keep normal development builds usable with a source archive or a custom SDK.
 # Release builds must instead use the exact clean revisions in THIRD_PARTY_NOTICES.
-function(lsx_verify_checkout name directory expected)
-    get_filename_component(root "${directory}" REALPATH)
-    if(NOT EXISTS "${root}/.git")
-        message(FATAL_ERROR "${name}: release builds require a clean Git checkout at ${expected}")
-    endif()
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${root}" rev-parse HEAD
-        RESULT_VARIABLE status OUTPUT_VARIABLE actual OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(NOT status EQUAL 0 OR NOT "${actual}" STREQUAL "${expected}")
-        message(FATAL_ERROR "${name}: expected ${expected}, got ${actual}")
-    endif()
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${root}" status --porcelain
-        --untracked-files=all --ignored --ignore-submodules=none
-        RESULT_VARIABLE status OUTPUT_VARIABLE dirty)
-    if(NOT status EQUAL 0 OR dirty)
-        message(FATAL_ERROR "${name}: dirty source tree; use a clean checkout and an external build directory")
-    endif()
-    set(${name}_revision "${actual}" PARENT_SCOPE)
-endfunction()
-
 if(LSX_RELEASE_CHECKS)
     if(NOT ENABLE_HRUFT OR NOT BUILD_GUI OR NOT BUILD_TESTING)
         message(FATAL_ERROR "Release requires BUILD_GUI=ON, ENABLE_HRUFT=ON and BUILD_TESTING=ON")
@@ -30,8 +11,13 @@ if(LSX_RELEASE_CHECKS)
         message(FATAL_ERROR "Release builds compile liblsx from source; unset LIBLSX_LIBRARY")
     endif()
     find_package(Git REQUIRED)
-    lsx_verify_checkout(liblsx "${LIBLSX_ROOT}" a091ef2703b88e1ece39c1fbe5f6525401fff139)
-    lsx_verify_checkout(udt4 "${UDT_ROOT}" 82e1832dca04260a0539861ecebafe19cb2a3c93)
+    include("${CMAKE_CURRENT_LIST_DIR}/VerifySources.cmake")
+    add_custom_target(lsx-release-guard
+        COMMAND "${CMAKE_COMMAND}" "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+            "-DLIBLSX_ROOT=${LIBLSX_ROOT}" "-DUDT_ROOT=${UDT_ROOT}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/VerifySources.cmake"
+        COMMENT "Rechecking pinned liblsx and UDT4 checkouts"
+        VERBATIM)
 else()
     set(liblsx_revision "development (not pinned)")
     set(udt4_revision "development (not pinned)")

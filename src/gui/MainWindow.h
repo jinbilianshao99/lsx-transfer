@@ -61,6 +61,9 @@ private:
     bool sendFiles(const QStringList& paths, const lsx::transfer::DeviceInfo& target);
     void sendClipboard();
     bool enqueue(std::function<void(const lsx::transfer::TransferManager&)> work);
+    void reapOutgoing();
+    bool sameTarget(const lsx::transfer::DeviceInfo& target,
+                    const std::shared_ptr<std::atomic<bool>>& token);
     void updateActions();
     void refreshActivity();
     void alert(const QString& message);

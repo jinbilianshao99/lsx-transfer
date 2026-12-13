@@ -9,10 +9,22 @@ foreach(file IN ITEMS build/lsx-transfer.exe build/lsx-transfer-cli.exe
         runtime/libgcc_s_seh-1.dll runtime/libstdc++-6.dll runtime/libwinpthread-1.dll)
     file(WRITE "${root}/${file}" "fixture")
 endforeach()
+# Mirror only the distribution inputs; never edit the source tree.
+set(project "${root}/project")
+file(MAKE_DIRECTORY "${project}/cmake")
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/../cmake/package-windows.cmake"
+          "${CMAKE_CURRENT_LIST_DIR}/../cmake/BuildReceipt.cmake" DESTINATION "${project}/cmake")
+foreach(item IN ITEMS README.md LICENSE THIRD_PARTY_NOTICES.md docs/PROJECT.md docs/PROTOCOL_V1.md
+        licenses/GCC-exception-3.1.txt licenses/GPL-3.0-only.txt licenses/LGPL-3.0-only.txt
+        licenses/LLVM-MinGW.txt licenses/MinGW-w64.txt licenses/liblsx-MIT.txt
+        licenses/miniz-MIT.txt licenses/udt4-BSD.txt)
+    file(WRITE "${project}/${item}" "fixture for ${item}")
+endforeach()
+file(WRITE "${project}/docs/local-backup.md" "not part of the distribution")
 function(package dev expected)
     execute_process(COMMAND "${CMAKE_COMMAND}" "-DBUILD_DIR=${root}/build" "-DQT_SDK_DIR=${sdk}"
         "-DQT_RUNTIME_DIR=${root}/runtime" "-DLSX_DEVELOPMENT_PACKAGE=${dev}"
-        -P "${CMAKE_CURRENT_LIST_DIR}/../cmake/package-windows.cmake"
+        -P "${project}/cmake/package-windows.cmake"
         RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
     # CMake wraps its own message text at 79 columns, which can split a phrase.
     string(REGEX REPLACE "[ \t\r\n]+" " " err "${err}")
@@ -25,10 +37,53 @@ function(package dev expected)
     endif()
 endfunction()
 package(OFF "Missing Qt SDK release record")
+foreach(item IN ITEMS sbom/qtbase-6.12.0.spdx config_qtbase.opt config_qtbase.summary)
+    file(WRITE "${sdk}/${item}" "fixture")
+endforeach()
+set(manifest "${root}/build/build-manifest.txt")
+# Manifest content must certify a Windows release before any receipt is consulted.
+file(REMOVE "${manifest}")
+package(OFF "Use a Windows release build")
+file(WRITE "${manifest}" "release_checks=OFF\ntarget=Windows-x86_64\nQt=6.12.0\n")
+package(OFF "Use a Windows release build")
+file(WRITE "${manifest}" "release_checks=ON\ntarget=Linux-x86_64\nQt=6.12.0\n")
+package(OFF "Use a Windows release build")
+file(WRITE "${manifest}" "release_checks=ON\ntarget=Windows-x86_64\nQt=6.8.0\n")
+package(OFF "Use a Windows release build")
+file(WRITE "${manifest}" "release_checks=ON\ntarget=Windows-x86_64\nQt=6.12.0\n")
+package(OFF "Missing link receipt")
+foreach(item IN ITEMS lsx-transfer.exe lsx-transfer-cli.exe)
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-DBINARY=${root}/build/${item}" "-DMANIFEST=${manifest}"
+        -P "${project}/cmake/BuildReceipt.cmake" RESULT_VARIABLE code)
+    if(NOT code EQUAL 0 OR NOT EXISTS "${root}/build/${item}.receipt")
+        message(FATAL_ERROR "Could not create receipt for ${item}")
+    endif()
+endforeach()
+file(APPEND "${root}/build/lsx-transfer-cli.exe" "changed")
+package(OFF "Stale executable or build manifest")
+file(WRITE "${root}/build/lsx-transfer-cli.exe" "fixture")
+file(APPEND "${manifest}" "changed=yes\n")
+package(OFF "Stale executable or build manifest")
 package(ON "")
 set(dir "${root}/build/portable-dev")
 if(NOT EXISTS "${dir}/libstdc++-6.dll" OR NOT EXISTS "${dir}/SHA256SUMS")
     message(FATAL_ERROR "Missing GCC runtime or checksums")
+endif()
+if(EXISTS "${dir}/docs/local-backup.md" OR NOT EXISTS "${dir}/docs/PROJECT.md"
+        OR NOT EXISTS "${dir}/licenses/liblsx-MIT.txt")
+    message(FATAL_ERROR "Incorrect documentation or license contents")
+endif()
+file(READ "${dir}/SHA256SUMS" hashes)
+file(GLOB_RECURSE actual_files LIST_DIRECTORIES FALSE RELATIVE "${dir}" "${dir}/*")
+list(REMOVE_ITEM actual_files SHA256SUMS)
+list(SORT actual_files)
+set(expected_hashes "")
+foreach(item IN LISTS actual_files)
+    file(SHA256 "${dir}/${item}" digest)
+    string(APPEND expected_hashes "${digest}  ${item}\n")
+endforeach()
+if(NOT expected_hashes STREQUAL hashes)
+    message(FATAL_ERROR "Package checksums differ from file contents")
 endif()
 file(WRITE "${root}/runtime/libc++.dll" "fixture")
 file(WRITE "${root}/runtime/libunwind.dll" "fixture")
@@ -41,37 +96,4 @@ package(ON "")
 if(NOT EXISTS "${dir}/libc++.dll" OR EXISTS "${dir}/libstdc++-6.dll")
     message(FATAL_ERROR "Stale runtime files in LLVM package")
 endif()
-
-# The release gate below was previously never reached: every case above is a
-# development package, which returns before the manifest and PE checks.
-function(release_package expected)
-    execute_process(COMMAND "${CMAKE_COMMAND}" "-DBUILD_DIR=${root}/build" "-DQT_SDK_DIR=${sdk}"
-        "-DQT_RUNTIME_DIR=${root}/runtime" "-DLSX_DEVELOPMENT_PACKAGE=OFF"
-        "-DPE_OBJDUMP=${CMAKE_COMMAND}"
-        -P "${CMAKE_CURRENT_LIST_DIR}/../cmake/package-windows.cmake"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
-    string(REGEX REPLACE "[ \t\r\n]+" " " err "${err}")
-    if(rc EQUAL 0 OR NOT err MATCHES "${expected}")
-        message(FATAL_ERROR "Expected release refusal: ${expected}, got ${rc}: ${out} ${err}")
-    endif()
-endfunction()
-file(RENAME "${dir}" "${root}/saved-release")
-file(MAKE_DIRECTORY "${sdk}/sbom")
-foreach(record IN ITEMS sbom/qtbase-6.12.0.spdx config_qtbase.opt config_qtbase.summary)
-    file(WRITE "${sdk}/${record}" "fixture")
-endforeach()
-set(manifest "${root}/build/build-manifest.txt")
-file(WRITE "${manifest}" "release_checks=ON\ntarget=Windows-x86_64\nQt=6.12.0\n")
-# No manifest at all, then a manifest that does not certify release checks.
-file(REMOVE "${manifest}")
-release_package("Use a Windows release build")
-file(WRITE "${manifest}" "release_checks=OFF\ntarget=Windows-x86_64\nQt=6.12.0\n")
-release_package("Use a Windows release build")
-file(WRITE "${manifest}" "release_checks=ON\ntarget=Linux-x86_64\nQt=6.12.0\n")
-release_package("Use a Windows release build")
-file(WRITE "${manifest}" "release_checks=ON\ntarget=Windows-x86_64\nQt=6.8.0\n")
-release_package("Use a Windows release build")
-# Certified manifest: the gate must reach PE import verification.
-file(WRITE "${manifest}" "release_checks=ON\ntarget=Windows-x86_64\nQt=6.12.0\n")
-release_package("Cannot verify PE imports")
 file(REMOVE_RECURSE "${root}")

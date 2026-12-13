@@ -61,6 +61,8 @@ std::string peerErrorText(const Bytes& payload);
 
 Bytes encode(const DeviceInfo&);
 Bytes encode(const Offer&);
+// v1 uses the sender ID in place of the transfer ID for the manifest digest.
+Bytes encodeOfferWithId(const Offer&, const std::string& id);
 Bytes encode(const Chunk&);
 Bytes encode(const OfferAck&);
 Bytes encode(const ChunkAck&);
@@ -70,6 +72,8 @@ bool decode(const Bytes&, Chunk&);
 bool decode(const Bytes&, OfferAck&);
 bool decode(const Bytes&, ChunkAck&);
 Bytes encodeFrame(MsgType, const Bytes&);
+// Append an existing v1 tag directly to the wire buffer. The wire length includes the tag.
+Bytes encodeTaggedFrame(MsgType, const Bytes& payload, const Bytes& tag);
 // v1 authenticates the untagged frame followed by the little-endian sequence number.
 Bytes frameMacInput(MsgType, const Bytes&, std::uint64_t sequence);
 bool decodeHeader(const Bytes&, MsgType&, std::uint32_t&);

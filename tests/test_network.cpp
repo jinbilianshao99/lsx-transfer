@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <thread>
 
 using namespace lsx::transfer;
@@ -40,6 +41,7 @@ struct FakeNetwork {
     std::atomic<Link> link{Online};
     std::atomic<unsigned> joins{0}, leaves{0}, messages{0};
     std::atomic<bool> receiveError{false}, bindError{false};
+    std::function<void()> onSend;
 };
 
 const DeviceInfo self{"self", "Local", "127.0.0.1", 45679, 0};
@@ -74,6 +76,7 @@ public:
 
     bool sendTo(const Bytes&, std::uint32_t address, std::uint16_t) override
     {
+        if (state_.onSend) state_.onSend();
         return state_.link != FakeNetwork::Partial || address != htonl(INADDR_BROADCAST);
     }
 
@@ -220,4 +223,64 @@ LSX_TEST(Network, DiscoveryCallbackCanRequestStop)
     discovery.stop();
     LSX_EXPECT_TRUE(restartRejected);
     LSX_EXPECT_EQ(seen.load(), 2);
+}
+
+LSX_TEST(Network, TcpCancellationBeforeAndDuringIo)
+{
+    auto server = TcpSocket::listener(0, BindScope::Loopback);
+    const DeviceInfo remote{"server", "Server", "127.0.0.1", server.localPort(), 0};
+    std::atomic<bool> cancel{false};
+    auto client = TcpSocket::connectTo(remote, nullptr);
+    DeviceInfo peer;
+    TcpSocket socket;
+    LSX_EXPECT_TRUE(eventually([&] { socket = server.acceptOne(peer, cancel); return bool(socket); }));
+
+    client.write({7}, nullptr);
+    cancel = true;
+    LSX_EXPECT_EQ(failure([&] { socket.read(1, &cancel); }), "传输已取消");
+    LSX_EXPECT_EQ(failure([&] { socket.read(0, &cancel); }), "传输已取消");
+    LSX_EXPECT_EQ(failure([&] { client.write({}, &cancel); }), "传输已取消");
+    LSX_EXPECT_EQ(failure([&] { client.write({8}, &cancel); }), "传输已取消");
+    LSX_EXPECT_EQ(failure([&] { client.writeUntil({9}, nullptr, Clock::now()); }), "TCP 操作超时");
+    cancel = false;
+    LSX_EXPECT_EQ(socket.read(1, &cancel, 2s), Bytes({7}));
+
+    auto interrupt = std::async(std::launch::async, [&] {
+        std::this_thread::sleep_for(15ms);
+        cancel = true;
+    });
+    const auto result = failure([&] { socket.read(1, &cancel, 2s); });
+    interrupt.get();
+    LSX_EXPECT_EQ(result, "传输已取消");
+    cancel = false;
+    client.write({10}, &cancel);
+    LSX_EXPECT_EQ(socket.read(1, &cancel, 2s), Bytes({10}));
+}
+
+LSX_TEST(Network, DiscoveryCoalescesOnlyPendingProbes)
+{
+    FakeNetwork state;
+    Discovery discovery([&] { return std::make_unique<FakeDiscovery>(state); });
+    state.messages = 1;
+    discovery.start(self, [&](const DeviceInfo&) {
+        // 在工作线程的回调中排入同一批探测，无须依赖调度时序。
+        for (int i = 0; i < 3; ++i) discovery.probe("127.0.0.1");
+        discovery.probe("127.0.0.2");
+    });
+    LSX_EXPECT_TRUE(eventually([&] { return discovery.status().sent == 6; }));
+    discovery.probe("127.0.0.1");
+    LSX_EXPECT_TRUE(eventually([&] { return discovery.status().sent == 7; }));
+    discovery.stop();
+}
+
+LSX_TEST(Network, DiscoveryStopsBetweenDestinations)
+{
+    FakeNetwork state;
+    Discovery discovery([&] { return std::make_unique<FakeDiscovery>(state); });
+    state.onSend = [&] { discovery.requestStop(); };
+    discovery.start(self, {});
+    LSX_EXPECT_TRUE(eventually([&] { return !discovery.running(); }));
+    discovery.stop();
+    LSX_EXPECT_EQ(discovery.status().sent, 1u);
+    LSX_EXPECT_EQ(state.joins.load(), 0u);
 }

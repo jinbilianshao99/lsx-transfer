@@ -14,16 +14,18 @@ int main(int argc, char** argv)
     const auto matches = [](const lsx_test::TestCase& test, const std::string& name) {
         return test.source == name || test.suite + "." + test.name == name;
     };
-    for (const auto& name : include) {
-        if (std::none_of(tests.begin(), tests.end(), [&](const auto& test) { return matches(test, name); })) {
-            std::fprintf(stderr, "Unknown test: %s\n", name.c_str());
+    const auto known = [&](const std::string& name) {
+        return std::any_of(tests.begin(), tests.end(), [&](const auto& test) { return matches(test, name); });
+    };
+    for (const auto& name : exclude) {
+        if (!known(name)) {
+            std::fprintf(stderr, "Unknown test exclusion: %s\n", name.c_str());
             return 2;
         }
     }
-    // A stale --exclude= name would silently re-enable a test the build meant to skip.
-    for (const auto& name : exclude) {
-        if (std::none_of(tests.begin(), tests.end(), [&](const auto& test) { return matches(test, name); })) {
-            std::fprintf(stderr, "Unknown excluded test: %s\n", name.c_str());
+    for (const auto& name : include) {
+        if (!known(name)) {
+            std::fprintf(stderr, "Unknown test: %s\n", name.c_str());
             return 2;
         }
     }

@@ -197,7 +197,7 @@ Settings readCurrent(const fs::path& path, ConfigStore& cfg)
     }
 
     s.device.device_id = getText(cfg, "device", "id");
-    s.device.name = getText(cfg, "device", "name", hostName());
+    s.device.name = getText(cfg, "device", "name", cfg.has("device", "name") ? std::string{} : hostName());
     // 只有缺项时才采用默认值，不能把非法的数字当作缺项。
     const auto number = [&](const char* section, const char* key, std::int64_t initial) {
         return cfg.has(section, key) ? cfg.getInt(section, key, 0) : initial;
@@ -209,7 +209,16 @@ Settings readCurrent(const fs::path& path, ConfigStore& cfg)
     s.device.tcp_port = static_cast<std::uint16_t>(port);
     s.transfer.block_size = static_cast<std::size_t>(size);
     s.transfer.max_parallel = static_cast<unsigned>(parallel);
-    s.auto_accept = cfg.getBool("transfer", "auto_accept", false);
+    // ConfigStore 对非法值同样返回传入的默认值。两种默认值都能得到
+    // 同一结果才算有效，保留其全部合法布尔别名及大小写处理。
+    const auto boolean = [&](const char* section, const char* key, bool fallback) {
+        if (!cfg.has(section, key)) return fallback;
+        const bool value = cfg.getBool(section, key, false);
+        if (value != cfg.getBool(section, key, true))
+            throw std::runtime_error(std::string(section) + "." + key + " 必须为布尔值（true 或 false）");
+        return value;
+    };
+    s.auto_accept = boolean("transfer", "auto_accept", false);
     const auto compression = cfg.getString("transfer", "compression", "deflate");
     if (compression != "deflate" && compression != "gzip")
         throw std::runtime_error("压缩格式必须为 deflate 或 gzip");
@@ -217,7 +226,7 @@ Settings readCurrent(const fs::path& path, ConfigStore& cfg)
     const auto mode = cfg.getString("transfer", "transport", "tcp");
     if (mode != "tcp" && mode != "hruft") throw std::runtime_error("传输模式必须为 tcp 或 hruft");
     s.transfer.transport = mode == "hruft" ? FileTransport::Hruft : FileTransport::Tcp;
-    s.transfer.encrypt = cfg.getBool("security", "require_encryption", true);
+    s.transfer.encrypt = boolean("security", "require_encryption", true);
     const auto key = cfg.getString("security", "shared_key_b64");
     if (!key.empty()) s.transfer.key = keyFromBase64(key);
     const auto directory = Settings::dataDirectory();
@@ -275,10 +284,19 @@ void replaceConfig(const fs::path& path, const std::string& content)
     }
 }
 
-void merge(Settings& s, const Settings& before, const Settings& current, bool prepared)
+// 返回合并后是否还有相对磁盘的实际改动。设备 ID 变更意味着配置身份已切换，
+// 不应将原设备的未保存设置（例如自动接收）套用到新设备。
+bool merge(Settings& s, const Settings& before, const Settings& current, bool prepared)
 {
-    const auto field = [prepared](auto& value, const auto& base, const auto& disk, const char* name) {
-        if (disk == base || disk == value) return;
+    if (before.device.device_id != current.device.device_id)
+        throw std::runtime_error("设备 ID 已更换，请重新加载设置");
+    bool changed = false;
+    const auto field = [&](auto& value, const auto& base, const auto& disk, const char* name) {
+        if (disk == value) return;
+        if (disk == base) {
+            changed = true;
+            return;
+        }
         if (prepared || value != base)
             throw std::runtime_error(std::string(name) + " 已被修改，请重新加载设置");
         value = disk;
@@ -295,6 +313,7 @@ void merge(Settings& s, const Settings& before, const Settings& current, bool pr
     field(s.auto_accept, before.auto_accept, current.auto_accept, "自动接收");
     field(s.destination, before.destination, current.destination, "接收目录");
     field(s.history_path, before.history_path, current.history_path, "历史数据库路径");
+    return changed;
 }
 
 } // namespace
@@ -356,20 +375,23 @@ Settings Settings::reconcile(const fs::path& path, bool commit) const
     next.baseline_.reset();
     next.source_ = file;
     next.prepared_ = !commit;
+    bool changed = !exists;
     if (exists) {
         const auto current = readCurrent(file, cfg);
         if (current.device.device_id.empty()) throw std::runtime_error("设备 ID 缺失，请重新加载设置");
-        merge(next, *baseline_, current, prepared_);
+        changed = merge(next, *baseline_, current, prepared_);
         if (!commit) next.baseline_ = std::make_shared<Settings>(current);
     }
     if (next.device.tcp_port == Discovery::kDiscoveryPort &&
         (!tracked || baseline_->device.tcp_port != Discovery::kDiscoveryPort))
         throw std::runtime_error("45678 留给设备发现，请选择其他传输端口");
 
-    const auto content = serialize(next, cfg);
-    if (commit) {
-        next.baseline_ = std::make_shared<Settings>(next);
-        replaceConfig(file, content);
+    // 仍在锁内完成了最新快照校验。无有效改动时无需重写 INI，
+    // 同时保留手工注释、原有路径写法以及文件的最后修改时间。
+    if (commit) next.baseline_ = std::make_shared<Settings>(next);
+    if (changed) {
+        const auto content = serialize(next, cfg);
+        if (commit) replaceConfig(file, content);
     }
     return next;
 }

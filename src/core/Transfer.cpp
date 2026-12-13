@@ -80,19 +80,19 @@ public:
         chunk_key = authenticate(key, transcript);
     }
 
-    void send(MsgType type, Bytes data = {})
+    void send(MsgType type, const Bytes& data = {})
     {
         if (data.size() > maxFrameSize - macSize) throw std::runtime_error("帧超过最大大小");
         const auto mac = tag(sendKey_, sent_++, type, data);
-        data.insert(data.end(), mac.begin(), mac.end());
-        rawSend(type, data);
+        rawSend(type, data, &mac);
     }
 
     Frame read(Clock::time_point deadline = Clock::now() + frameTimeout)
     {
         auto frame = rawRead(maxFrameSize, deadline);
         if (frame.payload.size() < macSize) throw std::runtime_error("认证帧长度无效");
-        const Bytes observed(frame.payload.end() - macSize, frame.payload.end());
+        std::array<std::uint8_t, macSize> observed;
+        std::copy_n(frame.payload.end() - macSize, macSize, observed.begin());
         frame.payload.resize(frame.payload.size() - macSize);
         const auto expected = tag(receiveKey_, received_++, frame.type, frame.payload);
         if (!verifyMac(expected, observed.data())) throw std::runtime_error("认证失败，请核对共享密钥");
@@ -124,9 +124,9 @@ private:
         return authenticate(key, frameMacInput(type, payload, sequence));
     }
 
-    void rawSend(MsgType type, const Bytes& data)
+    void rawSend(MsgType type, const Bytes& data, const Bytes* mac = nullptr)
     {
-        const auto bytes = encodeFrame(type, data);
+        const auto bytes = mac ? encodeTaggedFrame(type, data, *mac) : encodeFrame(type, data);
         const auto deadline = type == MsgType::Hello || type == MsgType::Challenge
                             ? handshakeDeadline_ : Clock::now() + frameTimeout;
         std::visit([&](const auto& socket) { socket.writeUntil(bytes, cancel_, deadline); }, socket_);
@@ -153,10 +153,9 @@ private:
     std::uint64_t sent_ = 0, received_ = 0;
 };
 
-std::string digestId(Offer offer, const std::string& sender)
+std::string digestId(const Offer& offer, const std::string& sender)
 {
-    offer.transfer_id = sender;
-    return sha256Text(encode(offer));
+    return sha256Text(encodeOfferWithId(offer, sender));
 }
 
 bool isDigest(const std::string& text)
@@ -197,15 +196,33 @@ std::string normalizedFileName(const std::string& name)
 #endif
 }
 
-void validateManifest(const Offer& offer)
+void validateFileNames(const Offer& offer)
 {
     if (offer.files.empty() || offer.files.size() > maxFiles)
         throw std::runtime_error("文件清单数量无效");
     std::set<std::string> names;
-    std::uint64_t total = 0;
     for (const auto& file : offer.files) {
         if (!names.insert(normalizedFileName(file.rel_path)).second)
-            throw std::runtime_error("文件清单含同名文件");
+            throw std::runtime_error("文件清单含同名文件，请先重命名或分批发送");
+    }
+}
+
+Offer prepareSelection(const std::vector<fs::path>& paths)
+{
+    if (paths.empty() || paths.size() > maxFiles) throw std::runtime_error("请选择需要发送的文件");
+    Offer offer;
+    offer.files.reserve(paths.size());
+    for (const auto& path : paths)
+        offer.files.push_back({ioPath(path).filename().u8string(), 0, {}});
+    validateFileNames(offer);
+    checkOfferBudget(offer.files);
+    return offer;
+}
+
+void validateFileData(const Offer& offer)
+{
+    std::uint64_t total = 0;
+    for (const auto& file : offer.files) {
         if (!isDigest(file.sha256) ||
             file.size > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - total)
             throw std::runtime_error("清单大小或 SHA256 无效");
@@ -338,7 +355,10 @@ public:
     OfferAck offsets()
     {
         OfferAck ack;
+        ack.offsets.reserve(offer_.files.size());
         for (const auto& entry : offer_.files) {
+            // 创建文件、读取元数据和空文件校验都可能没有 SHA 数据块回调。
+            onVerify_();
             if (published_) {
                 ack.offsets.push_back(entry.size);
                 continue;
@@ -348,6 +368,8 @@ public:
             if (status.type() == fs::file_type::not_found) {
                 std::ofstream empty(path, std::ios::binary);
                 if (!empty) throw std::runtime_error("无法创建接收文件");
+                empty.close();
+                if (!empty) throw std::runtime_error("接收文件关闭失败");
                 ack.offsets.push_back(0);
                 continue;
             }
@@ -403,6 +425,7 @@ public:
     {
         if (published_) return;
         for (const auto& entry : offer_.files) {
+            onVerify_();
             auto path = stage_ / fs::u8path(entry.rel_path);
             checkRegular(path);
             if (fs::file_size(path) != entry.size || sha256File(path, onVerify_) != entry.sha256) {
@@ -415,12 +438,14 @@ public:
         std::set<std::string> missing;
         for (const auto& file : offer_.files) missing.insert(file.rel_path);
         for (const auto& item : fs::directory_iterator(stage_)) {
+            onVerify_();
             if (!missing.erase(item.path().filename().u8string()))
                 throw std::runtime_error("暂存目录有清单外的条目，已保留目录，请检查后重试");
             checkRegular(item.path());
         }
         if (!missing.empty()) throw std::runtime_error("暂存目录缺少清单文件，请重试");
         if (fs::exists(fs::symlink_status(final_))) throw std::runtime_error("目标目录已存在");
+        onVerify_();
         fs::rename(stage_, final_);
     }
 
@@ -433,6 +458,7 @@ private:
 
     void verify(const fs::path& path, const FileEntry& entry) const
     {
+        onVerify_();
         checkRegular(path);
         if (fs::file_size(path) != entry.size || sha256File(path, onVerify_) != entry.sha256)
             throw std::runtime_error("同名目标文件已存在且内容不同");
@@ -522,7 +548,8 @@ struct TransferManager::Impl {
             } else {
                 if (request.type != MsgType::Offer || !decode(request.payload, pending.offer))
                     throw std::runtime_error("文件清单无效");
-                validateManifest(pending.offer);
+                validateFileNames(pending.offer);
+                validateFileData(pending.offer);
                 const auto& transferId = pending.offer.transfer_id;
                 if (!isDigest(transferId) || transferId != digestId(pending.offer, peer.device_id))
                     throw std::runtime_error("传输标识无效");
@@ -810,6 +837,11 @@ bool TransferManager::receiving() const { return impl_->activeConnections != 0; 
 bool TransferManager::listening() const { return impl_->running && !impl_->stop; }
 bool TransferManager::weakListening() const { return listening() && impl_->weakReady; }
 
+void checkFileSelection(const std::vector<fs::path>& paths)
+{
+    (void)prepareSelection(paths);
+}
+
 bool hruftAvailable()
 {
 #ifdef LSX_TRANSFER_WITH_UDT
@@ -829,12 +861,11 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
         if (!paths.empty()) record.display_name = paths.front().filename().u8string();
         checkCancelled(cancel);
         checkWireIdentity(impl_->identity());
-        Offer offer;
-        if (paths.empty() || paths.size() > maxFiles) throw std::runtime_error("请选择需要发送的文件");
+        auto offer = prepareSelection(paths);
         std::vector<SourceFile> sources;
         sources.reserve(paths.size());
-        offer.files.reserve(paths.size());
-        for (const auto& original : paths) {
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            const auto& original = paths[i];
             checkCancelled(cancel);
             if (!fs::is_regular_file(ioPath(original)))
                 throw std::runtime_error("只能发送普通文件：" + original.u8string());
@@ -842,9 +873,8 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
             if (source.size > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
                               offer.total_bytes) throw std::runtime_error("文件过大");
             offer.total_bytes += source.size;
-            offer.files.push_back({source.path.filename().u8string(), source.size, {}});
+            offer.files[i].size = source.size;
         }
-        checkOfferBudget(offer.files);
         for (std::size_t i = 0; i < sources.size(); ++i) {
             checkCancelled(cancel);
             sources[i].check();
@@ -855,7 +885,7 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
             });
             sources[i].check();
         }
-        validateManifest(offer);
+        validateFileData(offer);
         offer.transfer_id = digestId(offer, impl_->self.device_id);
         applyOffer(record, offer);
         auto channel = impl_->open(peer, impl_->options.transport, cancel);
@@ -870,6 +900,7 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
         }
         record.status = "partial";
         if (impl_->callbacks.progress) impl_->callbacks.progress(record, processed);
+        Bytes raw; // 复用本次发送的读取缓冲，短块只改变有效长度。
         for (std::size_t i = 0; i < paths.size(); ++i) {
             const auto& entry = offer.files[i];
             auto offset = ack.offsets[i];
@@ -888,7 +919,7 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
                 while (count < chunksPerWindow && next < entry.size) {
                     checkCancelled(cancel);
                     sources[i].checkPeriodically(nextCheck);
-                    Bytes raw(static_cast<std::size_t>(std::min<std::uint64_t>(
+                    raw.resize(static_cast<std::size_t>(std::min<std::uint64_t>(
                         entry.size - next, impl_->options.block_size)));
                     if (!file.read(reinterpret_cast<char*>(raw.data()), raw.size()))
                         throw std::runtime_error("发送文件读取失败：" + paths[i].u8string());
@@ -947,7 +978,7 @@ TransferRecord TransferManager::sendClipboard(const DeviceInfo& peer, const std:
             packChunk(chunk, Bytes(text.begin(), text.end()), channel.chunk_key, impl_->options.encrypt, impl_->options.gzip);
             payload = encode(chunk);
         }
-        channel.send(MsgType::Clipboard, std::move(payload));
+        channel.send(MsgType::Clipboard, payload);
         awaitCommit(channel, record);
         if (impl_->callbacks.progress) {
             try {

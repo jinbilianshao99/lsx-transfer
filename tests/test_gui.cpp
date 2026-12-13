@@ -4,6 +4,8 @@
 #include "gui/MainWindow.h"
 #include "gui/DeviceListWidget.h"
 #include "gui/TransferPanel.h"
+#include "gui/HistoryView.h"
+#include "gui/TransferStatus.h"
 
 #include <QAbstractButton>
 #include <QAction>
@@ -42,6 +44,8 @@ public:
 class GuiTest : public QObject {
     Q_OBJECT
 private slots:
+    void selectedPeerExpiry();
+    void historyRefresh();
     void queueRetentionAndContentTypes();
     void legacyTransport();
     void settingsAndListenerRecovery();
@@ -49,6 +53,52 @@ private slots:
     void hruftPeerOnDiscoveryPort();
     void dragFileAndAcceptClipboard();
 };
+
+void GuiTest::selectedPeerExpiry()
+{
+    DeviceListWidget devices;
+    devices.found({"expired", "原接收端", "127.0.0.1", 45001, nowMs() - 10000});
+    devices.found({"live", "在线设备", "127.0.0.1", 45002, nowMs()});
+    devices.setCurrentRow(0);
+    QVERIFY(devices.selectedDevice().has_value());
+    devices.removeExpired();
+    QCOMPARE(devices.count(), 1);
+    QVERIFY(!devices.selectedDevice().has_value());
+    devices.setCurrentRow(0);
+    devices.found({"expired2", "临时设备", "127.0.0.1", 45003, nowMs() - 10000});
+    devices.removeExpired();
+    QVERIFY(devices.selectedDevice() && devices.selectedDevice()->device_id == "live");
+}
+
+void GuiTest::historyRefresh()
+{
+    HistoryView history;
+    TransferRecord record;
+    record.id = "result";
+    record.direction = "send";
+    record.status = "failed";
+    record.error = "未完成";
+    history.updateHistory({record});
+    QSignalSpy changes(history.model(), &QAbstractItemModel::dataChanged);
+    history.updateHistory({record});
+    QCOMPARE(changes.size(), 0);
+    record.status = "ok";
+    record.error.clear();
+    history.updateHistory({record});
+    QCOMPARE(history.item(0, 4)->text(), QString("已完成"));
+    QVERIFY(history.item(0, 4)->toolTip().isEmpty());
+    QVERIFY(changes.size() >= 1);
+
+    const auto success = transferNotification(record, "无法保存");
+    QVERIFY(success.contains("传输完成") && success.contains("历史记录写入失败"));
+    record.status = "committed_unconfirmed";
+    const auto uncertain = transferNotification(record, "无法保存");
+    QVERIFY(uncertain.contains("回执未送达") && uncertain.contains("历史记录写入失败"));
+    record.status = "failed";
+    record.error = "无法读取文件";
+    const auto failure = transferNotification(record, "无法保存");
+    QVERIFY(failure.contains("无法读取文件") && failure.contains("历史记录写入失败"));
+}
 
 void GuiTest::queueRetentionAndContentTypes()
 {
@@ -195,7 +245,7 @@ void GuiTest::settingsAndListenerRecovery()
 
 namespace {
 struct Preview {
-    QString target, endpoint, summary, note, firstName, remainder;
+    QString target, endpoint, summary, note, firstName, remainder, refreshed;
     int rows = 0;
     bool ready = false, canSend = false, cancelDefault = false;
 };
@@ -219,11 +269,18 @@ Preview drivePreview(TestWindow& window, const std::function<void()>& trigger, b
         auto* buttons = dialog->findChild<QDialogButtonBox*>();
         auto* list = dialog->findChild<QTableWidget*>("previewFiles");
         if (!buttons || !list || !list->item(0, 1)) return;
-        poll.stop();
         auto label = [dialog](const char* name) {
             auto* item = dialog->findChild<QLabel*>(QString::fromLatin1(name));
             return item ? item->text() : QString();
         };
+        if (value.ready) {
+            // A changed file must stay in the dialog until a new decision.
+            if (label("previewNote").contains("已刷新预览")) {
+                value.refreshed = label("previewSummary");
+                buttons->button(QDialogButtonBox::Cancel)->click();
+            }
+            return;
+        }
         value.target = label("sectionTitle");
         value.endpoint = label("previewEndpoint");
         value.summary = label("previewSummary");
@@ -313,6 +370,22 @@ void GuiTest::previewSelectedFiles()
     QVERIFY(missing.ready && !missing.canSend && missing.note.contains("缺失.txt"));
     QVERIFY(missing.summary.contains("总大小未知"));
     QVERIFY(missing.summary.contains(QLocale().formattedDataSize(4)));
+    selection = {original.first(), original.first()};
+    const auto duplicate = drivePreview(window, choose, false);
+    QVERIFY(duplicate.ready && !duplicate.canSend && duplicate.note.contains("同名"));
+    selection = original;
+    bool appended = false;
+    const auto resized = drivePreview(window, choose, true, [&] {
+        QFile last(original.last()); // outside the first 12 visible names
+        appended = last.open(QIODevice::Append) && last.write("updated") == 7;
+    });
+    QVERIFY(appended && resized.refreshed.contains(QLocale().formattedDataSize(15)));
+    const auto retimed = drivePreview(window, choose, true, [&] {
+        const auto path = fs::u8path(original.first().toStdString());
+        fs::last_write_time(path, fs::last_write_time(path) - std::chrono::seconds(10));
+    });
+    QVERIFY(retimed.refreshed.contains(QLocale().formattedDataSize(15)));
+    QCOMPARE(requests.load(), 0);
     selection = {original.at(1)};
     const auto changed = drivePreview(window, choose, true, [&] {
         auto moved = peer;
@@ -427,7 +500,11 @@ void GuiTest::dragFileAndAcceptClipboard()
     desktop.discover = false;
     desktop.loopbackOnly = true;
     desktop.confirmationTimeout = std::chrono::seconds(2);
-    desktop.readClipboard = [&](QWidget&) { return clipboard; };
+    std::function<void()> duringRead;
+    desktop.readClipboard = [&](QWidget&) {
+        if (duringRead) duringRead();
+        return clipboard;
+    };
     desktop.writeClipboard = [&](QWidget&, const QString& text) {
         if (clipboardWritable) clipboard = text;
         return clipboardWritable;
@@ -443,6 +520,9 @@ void GuiTest::dragFileAndAcceptClipboard()
     window.show();
     auto* devices = dynamic_cast<DeviceListWidget*>(window.findChild<QListWidget*>("deviceList"));
     QVERIFY(devices);
+    // Slot release must not rely on the old half-second device maintenance timer.
+    for (auto* timer : window.findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
+        if (timer->interval() == 500) timer->stop();
     devices->found({"probe-" + randomId(), "诊断", "127.0.0.1", peer.tcp_port, nowMs()});
     QCOMPARE(devices->count(), 0);
     peer.last_seen_ms = nowMs();
@@ -511,6 +591,16 @@ void GuiTest::dragFileAndAcceptClipboard()
     });
     QVERIFY(action != actions.end());
     QTRY_VERIFY_WITH_TIMEOUT((*action)->isEnabled(), 5000);
+    duringRead = [&] {
+        auto changed = peer;
+        changed.tcp_port = peer.tcp_port == 45680 ? 45681 : 45680;
+        devices->found(changed);
+    };
+    (*action)->trigger();
+    QVERIFY(window.statusBar()->currentMessage().contains("地址已变化"));
+    QVERIFY(!receivedClipboard.load());
+    duringRead = {};
+    devices->found(peer);
     (*action)->trigger();
     QTRY_VERIFY_WITH_TIMEOUT(receivedClipboard.load(), 5000);
 

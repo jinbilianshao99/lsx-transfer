@@ -25,7 +25,8 @@ public:
 #endif
 
     TcpSocket() = default;
-    explicit TcpSocket(Handle handle) : handle_(handle) {}
+    // 接管句柄并切换到非阻塞模式，保证直接尝试收发也能遵守截止时间。
+    explicit TcpSocket(Handle handle);
     TcpSocket(TcpSocket&& other) noexcept : handle_(std::exchange(other.handle_, invalid)) {}
     TcpSocket& operator=(TcpSocket&& other) noexcept
     {

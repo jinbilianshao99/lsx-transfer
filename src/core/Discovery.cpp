@@ -10,6 +10,7 @@
 #include <net/if.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <memory>
@@ -186,16 +187,20 @@ Discovery::Status broadcast(Transport& socket, const Bytes& announcement,
         if (stop) return status;
         if (adapter.broadcast && broadcasted.insert(adapter.broadcast).second)
             sendPacket(socket, status, announcement, adapter.broadcast);
+        // 单次发送可能等待系统超时；停机后不要再开始下一项网络操作。
+        if (stop) return status;
         if (!adapter.multicast || !current.insert(adapter.address).second) continue;
         if (!joined.count(adapter.address)) {
             if (socket.membership(adapter.address, true)) joined.insert(adapter.address);
             else fail(status, "发现组播入组失败：" + addressText(adapter.address));
         }
-        if (socket.selectInterface(adapter.address))
-            sendPacket(socket, status, announcement, group.s_addr);
-        else fail(status, "发现组播出口选择失败：" + addressText(adapter.address));
+        if (stop) return status;
+        if (socket.selectInterface(adapter.address)) {
+            if (!stop) sendPacket(socket, status, announcement, group.s_addr);
+        } else fail(status, "发现组播出口选择失败：" + addressText(adapter.address));
     }
     for (auto it = joined.begin(); it != joined.end();) {
+        if (stop) return status;
         if (current.count(*it)) ++it;
         else {
             if (!socket.membership(*it, false))
@@ -320,6 +325,7 @@ void Discovery::run(Transport& listener, const std::string& deviceId,
             !decode(frame.payload, peer) || peer.device_id == deviceId) continue;
         peer.ip = addressText(source);
         if (peer.ip.empty()) continue;
+        const auto failuresBefore = cycle.failures;
         try {
             if (onFound) onFound(peer);
         } catch (const std::exception& error) {
@@ -327,9 +333,12 @@ void Discovery::run(Transport& listener, const std::string& deviceId,
         } catch (...) {
             fail(cycle, "设备发现回调失败");
         }
-        if (!stop_ && frame.type == MsgType::Announce)
+        if (!stop_ && frame.type == MsgType::Announce) {
             sendPacket(listener, cycle, response, source, port);
-        publish(cycle);
+            publish(cycle);
+        } else if (cycle.failures != failuresBefore) {
+            publish(cycle);
+        }
     }
 }
 
@@ -339,7 +348,10 @@ void Discovery::probe(const std::string& ip)
     in_addr address{};
     if (inet_pton(AF_INET, ip.c_str(), &address) != 1) return;
     std::lock_guard<std::mutex> lock(probeMutex_);
-    if (probes_.size() < 32) probes_.push_back(address.s_addr);
+    // 同一批次只保留一次探测，避免重复刷新挤掉其他待发现设备。
+    if (!stop_ && probes_.size() < 32 &&
+        std::find(probes_.begin(), probes_.end(), address.s_addr) == probes_.end())
+        probes_.push_back(address.s_addr);
 }
 
 void Discovery::stop()

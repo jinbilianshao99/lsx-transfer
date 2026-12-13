@@ -148,6 +148,33 @@ LSX_TEST(Protocol, PublicErrorText)
     LSX_EXPECT_TRUE(std::string(policy.begin(), policy.end()).find("E_ENCRYPTION ") == 0);
 }
 
+LSX_TEST(Protocol, V1ManifestDigestAndTaggedFrames)
+{
+    const std::string sender = "device-a";
+    const Offer wire{std::string(64, 'a'), {{"文档.txt", 5, std::string(64, 'b')}}, 5};
+    auto previous = wire;
+    previous.transfer_id = sender;
+    LSX_EXPECT_EQ(encodeOfferWithId(wire, sender), encode(previous));
+    LSX_EXPECT_EQ(wire.transfer_id, std::string(64, 'a'));
+
+    // A 128-byte payload is exactly the first two-byte LEB128 length.
+    const Chunk chunk{"batch", "name", 0x0102, 128, Bytes(128, 'A')};
+    Bytes body{5, 'b', 'a', 't', 'c', 'h', 4, 'n', 'a', 'm', 'e',
+               2, 1, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0x80, 1};
+    body.insert(body.end(), 128, 'A');
+    LSX_EXPECT_EQ(encode(chunk), body);
+
+    const Bytes tag(frameTagSize, 0x57);
+    LSX_EXPECT_EQ(encodeTaggedFrame(MsgType::Complete, {}, tag), encodeFrame(MsgType::Complete, tag));
+    const auto framed = encodeTaggedFrame(MsgType::DataChunk, body, tag);
+    auto oldBody = body;
+    oldBody.insert(oldBody.end(), tag.begin(), tag.end());
+    LSX_EXPECT_EQ(framed, encodeFrame(MsgType::DataChunk, oldBody));
+    Frame decoded;
+    LSX_EXPECT_TRUE(decodeFrame(framed, decoded));
+    LSX_EXPECT_EQ(decoded.payload, oldBody);
+}
+
 LSX_TEST(Protocol, PeerErrorTextDropsControlBytes)
 {
     // A key-holding peer controls this text; it is printed and stored, so escapes must not survive.

@@ -90,15 +90,15 @@ UdtSocket UdtSocket::connectTo(const DeviceInfo& peer, const std::atomic<bool>* 
     if (!peer.tcp_port || inet_pton(AF_INET, peer.ip.c_str(), &address.sin_addr) != 1)
         throw std::runtime_error("请输入有效的 IPv4 地址和端口");
     detail::checkIoCancellation(cancel);
+    const auto deadline = Clock::now() + std::chrono::seconds(6);
     if (UDT::connect(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == UDT::ERROR)
         throw udtError("无法连接 HRUFT 对端");
-    const auto deadline = Clock::now() + std::chrono::seconds(6);
     for (;;) {
         const auto state = UDT::getsockstate(socket.handle_);
         detail::checkIoCancellation(cancel);
-        if (state == CONNECTED) return socket;
         if (state >= BROKEN || Clock::now() >= deadline)
             throw std::runtime_error("HRUFT 连接失败。请确认对端支持弱网模式且允许对应 UDP 端口。");
+        if (state == CONNECTED) return socket;
         pauseUntil(deadline, std::chrono::milliseconds(12));
     }
 }
@@ -139,6 +139,7 @@ void UdtSocket::write(const Bytes& bytes, const std::atomic<bool>* cancel) const
 void UdtSocket::writeUntil(const Bytes& bytes, const std::atomic<bool>* cancel,
                            Clock::time_point deadline) const
 {
+    if (bytes.empty()) checkWait(deadline, cancel);
     std::size_t offset = 0;
     while (offset < bytes.size()) {
         checkWait(deadline, cancel);
@@ -159,6 +160,7 @@ Bytes UdtSocket::read(std::size_t size, const std::atomic<bool>* cancel,
 Bytes UdtSocket::readUntil(std::size_t size, const std::atomic<bool>* cancel,
                            Clock::time_point deadline) const
 {
+    checkWait(deadline, cancel);
     Bytes bytes(size);
     std::size_t offset = 0;
     while (offset < size) {
