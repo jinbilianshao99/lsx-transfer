@@ -11,14 +11,17 @@
 #include <io.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 using namespace lsx::transfer;
@@ -91,6 +94,54 @@ struct Arguments {
     std::uint16_t port = 45679;
 };
 
+// Only one-shot senders own stdout in JSON mode. Keep all strings on an
+// allowlist: error messages, transfer IDs, credentials and paths are private.
+struct SendResult {
+    bool json = false, clipboard = false;
+    std::string_view status = "invalid_arguments";
+    std::optional<std::size_t> file_count;
+    std::optional<std::uint64_t> total_bytes;
+
+    void parseFlag(std::vector<std::string>& args)
+    {
+        const auto end = std::find(args.begin(), args.end(), "--");
+        const auto firstRemoved = std::remove(args.begin(), end, "--json");
+        const auto count = end - firstRemoved;
+        if (!count) return;
+        args.erase(firstRemoved, end);
+        if (args.empty() || (args.front() != "--send" && args.front() != "--clipboard"))
+            throw std::runtime_error("--json 仅支持 --send 或 --clipboard，文件名请放在 -- 之后");
+        json = true;
+        clipboard = args.front() == "--clipboard";
+        if (count != 1) throw std::runtime_error("--json 只能指定一次");
+    }
+
+    int finish(const TransferRecord& record)
+    {
+        if (record.status == "ok") status = "ok";
+        else if (record.status == "partial") status = "partial";
+        else if (record.status == "unconfirmed") status = "unconfirmed";
+        else status = "failed";
+        // The CLI reads at most chunkSize+1 bytes. For a larger clipboard or
+        // an incomplete file manifest there is no trustworthy total.
+        if ((clipboard && record.clipboard && record.total_bytes <= chunkSize) ||
+            (!clipboard && !record.transfer_id.empty()))
+            total_bytes = record.total_bytes;
+        return status == "ok" ? 0 : 1;
+    }
+
+    void print() const
+    {
+        const bool ok = status == "ok";
+        const char* confirmation = ok ? "confirmed" : status == "unconfirmed" ? "unknown" : "none";
+        std::cout << "{\"version\":1,\"kind\":\"" << (clipboard ? "clipboard" : "files")
+                  << "\",\"ok\":" << (ok ? "true" : "false") << ",\"status\":\"" << status
+                  << "\",\"confirmation\":\"" << confirmation << "\",\"file_count\":"
+                  << (file_count ? std::to_string(*file_count) : "null") << ",\"total_bytes\":"
+                  << (total_bytes ? std::to_string(*total_bytes) : "null") << "}\n";
+    }
+};
+
 // Reject bad invocations before loading (and possibly creating) settings/history.
 Arguments validate(const std::string& command, const std::vector<std::string>& args)
 {
@@ -121,7 +172,7 @@ Arguments validate(const std::string& command, const std::vector<std::string>& a
                 result.files.push_back(fs::u8path(args[i]));
             }
             if (result.files.empty() || result.files.size() > maxFiles)
-                throw std::runtime_error("--send IP PORT [--] FILE...");
+                throw std::runtime_error("--send IP PORT [--json] [--] FILE...");
         }
     } else if (command == "--discover") {
         if (args.size() > 3 || (args.size() > 1 &&
@@ -136,10 +187,12 @@ Arguments validate(const std::string& command, const std::vector<std::string>& a
     return result;
 }
 
-int run(const std::vector<std::string>& args)
+int run(const std::vector<std::string>& args, SendResult& result)
 {
     const std::string command = args.empty() ? "--help" : args[0];
     const auto options = validate(command, args);
+    result.file_count = options.files.size();
+    result.status = "preflight_error";
     if (command == "--version") {
         std::cout << "lsx-transfer " << LSX_TRANSFER_VERSION << '\n';
         return 0;
@@ -154,7 +207,8 @@ int run(const std::vector<std::string>& args)
             "                 --generate-key | --set-key (stdin) | --history\n"
             "                 --listen [--accept] [--framed] [--no-discovery] [--loopback-only] [--] [DESTINATION]\n"
             "                 stdout: UTF-8 + LF; --framed: 4-byte big-endian length + UTF-8\n"
-            "                 --send IP PORT [--] FILE... | --clipboard IP PORT (UTF-8 stdin)\n";
+            "                 --send IP PORT [--json] [--] FILE... | --clipboard IP PORT [--json] (UTF-8 stdin)\n"
+            "                 --json: one send result on stdout; diagnostics on stderr; do not auto-retry unconfirmed\n";
         return 0;
     }
 
@@ -229,7 +283,7 @@ int run(const std::vector<std::string>& args)
         history.add(record);
         std::lock_guard<std::mutex> lock(output);
         std::cerr << record.direction << ' ' << record.status;
-        if (!record.error.empty()) std::cerr << " " << record.error;
+        if (!result.json && !record.error.empty()) std::cerr << " " << record.error;
         std::cerr << '\n';
     };
     callbacks.clipboard = [&](const DeviceInfo&, const std::string& text) {
@@ -293,7 +347,7 @@ int run(const std::vector<std::string>& args)
     DeviceInfo peer{"", args[1], args[1], options.port, 0};
     TransferManager sender(settings.device, settings.transfer, callbacks);
     if (command == "--send")
-        return sender.sendFiles(peer, options.files).status == "ok" ? 0 : 1;
+        return result.finish(sender.sendFiles(peer, options.files));
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1)
         throw std::runtime_error("无法设置标准输入为二进制模式");
@@ -304,7 +358,7 @@ int run(const std::vector<std::string>& args)
     if (std::cin.bad() || (std::cin.fail() && !std::cin.eof()))
         throw std::runtime_error("读取剪贴板文本失败");
     text.resize(static_cast<std::size_t>(std::cin.gcount()));
-    return sender.sendClipboard(peer, text).status == "ok" ? 0 : 1;
+    return result.finish(sender.sendClipboard(peer, text));
 }
 
 } // namespace
@@ -330,9 +384,23 @@ int main(int argc, char** argv)
             args.emplace_back(argv[i]);
 #endif
         }
-        const int result = run(args);
-        flushOutput();
-        return result;
+        SendResult result;
+        int code = 1;
+        try {
+            result.parseFlag(args);
+            code = run(args, result);
+        } catch (const std::exception&) {
+            if (!result.json) throw;
+            std::cerr << (result.status == "invalid_arguments"
+                         ? "发送参数无效，--json 只能指定一次，使用 --help 查看用法\n"
+                         : "发送准备失败，请检查配置、共享密钥、传输模式和输入\n");
+        }
+        if (result.json) {
+            result.print();
+            flushOutput(code == 0 ? "传输已确认，但 JSON 写入失败，请勿重复发送"
+                                  : "JSON 写入失败，请核实接收结果后再决定是否重试");
+        } else flushOutput();
+        return code;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

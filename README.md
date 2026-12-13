@@ -2,6 +2,13 @@
 
 在 Windows 和 Linux 之间互传局域网文件与文本剪贴板。Qt 6 桌面版支持拖放、接收确认和传输历史，CLI 可独立运行。文件可用 TCP 通用模式，也可用 HRUFT 弱网模式（UDT4）。两种模式均支持加密和断点续传。
 
+## 本次源码迭代（iteration1）
+
+- **先核对再发文件。** 选择或拖入文件后，核对接收设备、地址和批次大小，点击「确认发送」才会排队。取消不会发出本批文件。
+- **脚本可读取发送结果。** CLI 单次文件和剪贴板发送可在端口后加 `--json`，读取确认状态和总字节数。旧命令不需要改写，见[命令行示例](docs/PROJECT.md#命令行)。
+
+这两项只改客户端交互，不改 [v1 传输协议](docs/PROTOCOL_V1.md)，也不增加第三方依赖。项目版本仍为 1.1.0；下方发布页中的原版安装包不一定含这些功能。要体验本次改动，请使用本快照[从源码构建](docs/PROJECT.md#从源码构建)。
+
 ## 安装与配对
 
 1. 从发布页下载对应平台的压缩包。Windows x64 解压后运行 `lsx-transfer.exe`。Manjaro x86_64 需要系统安装 Qt 6 Widgets 和 OpenSSL，解包后运行 `./lsx-transfer`。[GitHub Releases](https://github.com/jinbilianshao99/lsx-transfer/releases)

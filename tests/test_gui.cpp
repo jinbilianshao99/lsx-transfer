@@ -45,6 +45,7 @@ private slots:
     void queueRetentionAndContentTypes();
     void legacyTransport();
     void settingsAndListenerRecovery();
+    void previewSelectedFiles();
     void hruftPeerOnDiscoveryPort();
     void dragFileAndAcceptClipboard();
 };
@@ -192,6 +193,156 @@ void GuiTest::settingsAndListenerRecovery()
     }
 }
 
+namespace {
+struct Preview {
+    QString target, endpoint, summary, note, firstName, remainder;
+    int rows = 0;
+    bool ready = false, canSend = false, cancelDefault = false;
+};
+
+// Exercise the same modal dialog and its buttons as a real user, including
+// waiting for metadata on the pool. Keep assertions outside the nested loop.
+Preview drivePreview(TestWindow& window, const std::function<void()>& trigger, bool accept,
+                     const std::function<void()>& beforeClick = {})
+{
+    Preview value;
+    QTimer poll;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+        auto* dialog = window.findChild<QDialog*>("fileSendPreview");
+        if (!dialog) return;
+        if (elapsed.elapsed() > 4000) {
+            dialog->reject();
+            return;
+        }
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        auto* list = dialog->findChild<QTableWidget*>("previewFiles");
+        if (!buttons || !list || !list->item(0, 1)) return;
+        poll.stop();
+        auto label = [dialog](const char* name) {
+            auto* item = dialog->findChild<QLabel*>(QString::fromLatin1(name));
+            return item ? item->text() : QString();
+        };
+        value.target = label("sectionTitle");
+        value.endpoint = label("previewEndpoint");
+        value.summary = label("previewSummary");
+        value.note = label("previewNote");
+        value.remainder = label("previewRemainder");
+        value.rows = list->rowCount();
+        value.firstName = list->item(0, 0)->text();
+        auto* send = buttons->button(QDialogButtonBox::Ok);
+        auto* cancel = buttons->button(QDialogButtonBox::Cancel);
+        value.canSend = send->isEnabled();
+        value.cancelDefault = cancel->isDefault();
+        value.ready = true;
+        if (beforeClick) beforeClick();
+        (accept && value.canSend ? send : cancel)->click();
+    });
+    poll.start(15);
+    trigger();
+    return value;
+}
+}
+
+void GuiTest::previewSelectedFiles()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const auto root = fs::u8path(temporary.path().toStdString());
+    Settings settings;
+    settings.device = {randomId(), "本机", "127.0.0.1", 0, 0};
+    settings.destination = root / "inbox";
+    settings.history_path = root / "history.db";
+    settings.transfer.key = randomBytes(32);
+    settings.transfer.loopback_only = true;
+    {
+        TransferManager reserve(settings.device, settings.transfer);
+        reserve.listen(settings.destination, true);
+        settings.device.tcp_port = reserve.port();
+    }
+    DesktopServices desktop;
+    desktop.configPath = root / "settings.ini";
+    desktop.loopbackOnly = true;
+    desktop.discover = false;
+    settings.save(desktop.configPath);
+    QStringList selection;
+    desktop.chooseFiles = [&](QWidget*) { return selection; };
+    DeviceInfo peer{randomId(), "测试接收端", "127.0.0.1", 0, 0};
+    std::atomic<int> requests{0};
+    TransferCallbacks callbacks;
+    callbacks.accept = [&](const ReceiveRequest&) { ++requests; return true; };
+    TransferManager receiver(peer, settings.transfer, callbacks);
+    receiver.listen(root / "receiver");
+    peer.tcp_port = receiver.port();
+    peer.last_seen_ms = nowMs();
+    TestWindow window(nullptr, desktop);
+    window.show();
+    auto* devices = dynamic_cast<DeviceListWidget*>(window.findChild<QListWidget*>("deviceList"));
+    QVERIFY(devices);
+    devices->found(peer);
+    devices->setCurrentRow(0);
+    auto actions = window.findChildren<QAction*>();
+    auto fileAction = std::find_if(actions.begin(), actions.end(), [](auto* item) {
+        return item->text() == "发送文件";
+    });
+    QVERIFY(fileAction != actions.end() && (*fileAction)->isEnabled());
+    auto choose = [&] { (*fileAction)->trigger(); };
+    for (int i = 0; i < 14; ++i) {
+        QFile file(temporary.filePath(QString("测试文件 %1.txt").arg(i)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        if (i == 0 || i == 13) QCOMPARE(file.write("1234"), 4);
+        selection << file.fileName();
+    }
+    const auto original = selection;
+    const auto many = drivePreview(window, choose, false);
+    QVERIFY(many.ready && many.canSend && many.cancelDefault);
+    QVERIFY(many.target.contains("测试接收端"));
+    QVERIFY(many.endpoint.contains("127.0.0.1:" + QString::number(peer.tcp_port)));
+    QVERIFY(many.summary.contains("14 个文件"));
+    QVERIFY(many.summary.contains(QLocale().formattedDataSize(8)));
+    QCOMPARE(many.rows, 12);
+    QCOMPARE(many.firstName, QString("测试文件 0.txt"));
+    QVERIFY(many.remainder.contains("另有 2 项"));
+    QVERIFY(window.statusBar()->currentMessage().contains("已取消"));
+    selection = {temporary.path()};
+    const auto folder = drivePreview(window, choose, false);
+    QVERIFY(folder.ready && !folder.canSend && folder.note.contains("文件夹"));
+    selection = {original.first(), temporary.filePath("缺失.txt")};
+    const auto missing = drivePreview(window, choose, false);
+    QVERIFY(missing.ready && !missing.canSend && missing.note.contains("缺失.txt"));
+    QVERIFY(missing.summary.contains("总大小未知"));
+    QVERIFY(missing.summary.contains(QLocale().formattedDataSize(4)));
+    selection = {original.at(1)};
+    const auto changed = drivePreview(window, choose, true, [&] {
+        auto moved = peer;
+        moved.tcp_port = peer.tcp_port == 45679 ? 45680 : 45679;
+        devices->found(moved);
+    });
+    QVERIFY(changed.ready && changed.canSend);
+    QVERIFY(changed.summary.contains(QLocale().formattedDataSize(0)));
+    QVERIFY(window.statusBar()->currentMessage().contains("地址已变化"));
+    QCOMPARE(requests.load(), 0);
+    const auto* queue = window.findChild<QTableWidget*>("transferPanel");
+    QVERIFY(queue);
+    QCOMPARE(queue->rowCount(), 0);
+    devices->found(peer);
+    selection = {original.first()};
+    const auto confirmed = drivePreview(window, choose, true, [&] { selection = {original.last()}; });
+    QVERIFY(confirmed.ready && confirmed.canSend);
+    QTRY_COMPARE_WITH_TIMEOUT(requests.load(), 1, 5000);
+    auto hasReceived = [&](const QString& path) {
+        const auto name = fs::u8path(path.toStdString()).filename();
+        for (const auto& entry : fs::directory_iterator(root / "receiver")) {
+            if (entry.path().filename().u8string().front() == '.') continue;
+            if (fs::is_regular_file(entry.path() / name)) return true;
+        }
+        return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(hasReceived(original.first()), 5000);
+    QVERIFY(!hasReceived(original.last()));
+}
+
 void GuiTest::hruftPeerOnDiscoveryPort()
 {
     QTemporaryDir temporary;
@@ -328,8 +479,15 @@ void GuiTest::dragFileAndAcceptClipboard()
     window.dragEnterEvent(&drag);
     QVERIFY(drag.isAccepted());
     QCOMPARE(drag.dropAction(), Qt::CopyAction);
+    QDropEvent cancelled(QPointF(10, 10), both, &mime, Qt::LeftButton, Qt::ShiftModifier);
+    const auto declined = drivePreview(window, [&] { window.dropEvent(&cancelled); }, false);
+    QVERIFY(declined.ready && declined.canSend && !cancelled.isAccepted());
+    QVERIFY(!receivedFile.load());
     QDropEvent drop(QPointF(10, 10), both, &mime, Qt::LeftButton, Qt::ShiftModifier);
-    window.dropEvent(&drop);
+    const auto preview = drivePreview(window, [&] { window.dropEvent(&drop); }, true);
+    QVERIFY(preview.ready && preview.canSend);
+    QCOMPARE(preview.firstName, QString("资料 2026.txt"));
+    QVERIFY(preview.summary.contains(QLocale().formattedDataSize(13)));
     QVERIFY(drop.isAccepted());
     QCOMPARE(drop.dropAction(), Qt::CopyAction);
     QDropEvent full(QPointF(10, 10), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);

@@ -1,5 +1,6 @@
 #include "gui/MainWindow.h"
 #include "gui/DeviceListWidget.h"
+#include "gui/FileSendPreview.h"
 #include "gui/HistoryView.h"
 #include "gui/TransferPanel.h"
 #include "gui/WorkspaceStyle.h"
@@ -525,18 +526,35 @@ void MainWindow::chooseFiles()
 
 bool MainWindow::sendFiles(const QStringList& paths, const DeviceInfo& target)
 {
-    const auto current = devices_->selectedDevice();
-    if (!current || current->device_id != target.device_id || current->ip != target.ip ||
-        current->tcp_port != target.tcp_port) {
-        alert(tr("接收设备或地址已变化，未发送。请重新选择设备和文件。"));
+    const auto token = serviceToken_;
+    const auto stillSelected = [&] {
+        const auto current = devices_->selectedDevice();
+        if (!current || current->device_id != target.device_id || current->ip != target.ip ||
+            current->tcp_port != target.tcp_port || token != serviceToken_) {
+            alert(tr("接收设备或地址已变化，未发送。请重新选择设备和文件。"));
+            return false;
+        }
+        return filesAction_->isEnabled();
+    };
+    if (paths.isEmpty() || !stillSelected()) return false;
+    if (static_cast<std::size_t>(paths.size()) > maxFiles) {
+        alert(tr("每批最多发送 %1 个文件，请分批选择。").arg(maxFiles));
         return false;
     }
-    if (paths.isEmpty() || !filesAction_->isEnabled()) return false;
     try {
-        std::vector<fs::path> files;
-        for (const auto& file : paths) files.push_back(fs::u8path(file.toStdString()));
-        return enqueue([this, target, files = std::move(files)](const TransferManager& manager) {
-            manager.sendFiles(target, files, &stopping_);
+        FileSendPreview::Paths selected;
+        selected.reserve(static_cast<std::size_t>(paths.size()));
+        for (const auto& path : paths) selected.push_back(fs::u8path(path.toStdString()));
+        const auto files = std::make_shared<const FileSendPreview::Paths>(std::move(selected));
+        FileSendPreview preview(target, files, this);
+        if (preview.exec() != QDialog::Accepted) {
+            statusBar()->showMessage(tr("已取消，未发送文件"), 3000);
+            return false;
+        }
+        // Device discovery and queue updates continue while the dialog is open.
+        if (!stillSelected()) return false;
+        return enqueue([this, target, files](const TransferManager& manager) {
+            manager.sendFiles(target, *files, &stopping_);
         });
     } catch (const std::exception& error) {
         alert(QString::fromUtf8(error.what()));
