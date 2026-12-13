@@ -1,4 +1,5 @@
 #include "gui/DeviceListWidget.h"
+#include "DiscoveryRole.h"
 
 #include <QPainter>
 #include <QStyledItemDelegate>
@@ -59,6 +60,7 @@ DeviceListWidget::DeviceListWidget(QWidget* parent) : QListWidget(parent)
 
 void DeviceListWidget::found(const DeviceInfo& device)
 {
+    if (isDiscoveryProbe(device.device_id)) return; // Never replace a manual target with a probe.
     // 手动添加的同一端点改用已发现身份，并保留当前选择。
     const auto manual = "direct:" + device.ip + ":" + std::to_string(device.tcp_port);
     const auto prior = devices_.find(manual);

@@ -1,5 +1,7 @@
 #include "core/TcpSocket.h"
 
+#include <thread>
+
 namespace lsx::transfer {
 namespace {
 constexpr auto ioTimeout = std::chrono::seconds(90);
@@ -10,19 +12,19 @@ TcpSocket TcpSocket::create()
     initializeNetworking();
     TcpSocket socket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!socket) throw std::runtime_error("无法创建 TCP socket");
-    socket.nonblocking();
+    if (!socket.nonblocking()) throw std::runtime_error("无法设置 TCP 非阻塞模式");
     return socket;
 }
 
-void TcpSocket::nonblocking() const
+bool TcpSocket::nonblocking() const
 {
 #ifdef _WIN32
     unsigned long enabled = 1;
-    const bool ok = ioctlsocket(handle_, FIONBIO, &enabled) == 0;
+    return ioctlsocket(handle_, FIONBIO, &enabled) == 0;
 #else
-    const bool ok = fcntl(handle_, F_SETFL, O_NONBLOCK) == 0;
+    const int flags = fcntl(handle_, F_GETFL);
+    return flags >= 0 && fcntl(handle_, F_SETFL, flags | O_NONBLOCK) == 0;
 #endif
-    if (!ok) throw std::runtime_error("无法设置 TCP 非阻塞模式");
 }
 
 bool TcpSocket::retry()
@@ -55,21 +57,28 @@ bool TcpSocket::wait(bool writing, int milliseconds) const
 void TcpSocket::waitForIo(bool writing, Clock::time_point deadline,
                           const std::atomic<bool>* cancel) const
 {
-    while (Clock::now() < deadline) {
-        if (cancel && *cancel) throw std::runtime_error("传输已取消");
-        if (wait(writing, 100)) return;
+    for (;;) {
+        detail::checkIoCancellation(cancel);
+        const auto now = Clock::now();
+        if (now >= deadline) throw std::runtime_error("TCP 操作超时");
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+        if (!wait(writing, left > 25 ? 25 : static_cast<int>(left))) continue;
+        detail::checkIoCancellation(cancel);
+        if (Clock::now() >= deadline) throw std::runtime_error("TCP 操作超时");
+        return;
     }
-    throw std::runtime_error("TCP 操作超时");
 }
 
 TcpSocket TcpSocket::connectTo(const DeviceInfo& peer, const std::atomic<bool>* cancel)
 {
+    detail::checkIoCancellation(cancel);
     auto socket = create();
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(peer.tcp_port);
     if (!peer.tcp_port || inet_pton(AF_INET, peer.ip.c_str(), &address.sin_addr) != 1)
         throw std::runtime_error("请输入有效的 IPv4 地址和端口");
+    detail::checkIoCancellation(cancel);
     if (::connect(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
         if (!retry()) throw std::runtime_error("无法连接到 " + peer.ip);
         socket.waitForIo(true, Clock::now() + std::chrono::seconds(5), cancel);
@@ -78,10 +87,11 @@ TcpSocket TcpSocket::connectTo(const DeviceInfo& peer, const std::atomic<bool>* 
         if (getsockopt(socket.handle_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0 ||
             error != 0) throw std::runtime_error("无法连接到 " + peer.ip);
     }
+    detail::checkIoCancellation(cancel);
     return socket;
 }
 
-TcpSocket TcpSocket::listener(std::uint16_t port)
+TcpSocket TcpSocket::listener(std::uint16_t port, BindScope scope)
 {
     auto socket = create();
     const int enabled = 1;
@@ -93,7 +103,7 @@ TcpSocket TcpSocket::listener(std::uint16_t port)
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_addr.s_addr = htonl(scope == BindScope::Loopback ? INADDR_LOOPBACK : INADDR_ANY);
     if (setsockopt(socket.handle_, SOL_SOCKET, option, reinterpret_cast<const char*>(&enabled),
                    sizeof(enabled)) != 0 ||
         bind(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
@@ -113,23 +123,38 @@ std::uint16_t TcpSocket::localPort() const
 
 TcpSocket TcpSocket::acceptOne(DeviceInfo& peer, const std::atomic<bool>& stop) const
 {
-    if (stop || !wait(false, 100)) return {};
+    if (stop) return {};
     sockaddr_in address{};
     socklen_t size = sizeof(address);
     TcpSocket connection(accept(handle_, reinterpret_cast<sockaddr*>(&address), &size));
     if (!connection) {
-        if (retry()) return {};
-        throw std::runtime_error("接受 TCP 连接失败");
+#ifdef _WIN32
+        const int error = WSAGetLastError();
+#else
+        const int error = errno;
+#endif
+        const auto action = detail::classifyAcceptError(error);
+        if (action == detail::AcceptError::Fatal)
+            throw std::runtime_error("接受 TCP 连接失败，系统错误码 " + std::to_string(error));
+        if (action == detail::AcceptError::Backoff)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        return {};
     }
-    connection.nonblocking();
+    if (stop || !connection.nonblocking()) return {};
     char text[INET_ADDRSTRLEN]{};
-    if (inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text))) peer.ip = text;
+    if (!inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text))) return {};
+    peer.ip = text;
     return connection;
 }
 
 void TcpSocket::write(const Bytes& bytes, const std::atomic<bool>* cancel) const
 {
-    const auto deadline = Clock::now() + ioTimeout;
+    writeUntil(bytes, cancel, Clock::now() + ioTimeout);
+}
+
+void TcpSocket::writeUntil(const Bytes& bytes, const std::atomic<bool>* cancel,
+                           Clock::time_point deadline) const
+{
 #ifdef _WIN32
     constexpr int flags = 0;
 #else
@@ -147,9 +172,14 @@ void TcpSocket::write(const Bytes& bytes, const std::atomic<bool>* cancel) const
 }
 
 Bytes TcpSocket::read(std::size_t size, const std::atomic<bool>* cancel,
-                      std::chrono::seconds timeout) const
+                      std::chrono::milliseconds timeout) const
 {
-    const auto deadline = Clock::now() + timeout;
+    return readUntil(size, cancel, Clock::now() + timeout);
+}
+
+Bytes TcpSocket::readUntil(std::size_t size, const std::atomic<bool>* cancel,
+                           Clock::time_point deadline) const
+{
     Bytes bytes(size);
     std::size_t offset = 0;
     while (offset < size) {

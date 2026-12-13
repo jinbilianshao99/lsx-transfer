@@ -1,4 +1,5 @@
 #include "gui/TransferPanel.h"
+#include "gui/TransferStatus.h"
 
 #include <QHeaderView>
 #include <QProgressBar>
@@ -34,7 +35,7 @@ TransferPanel::Row& TransferPanel::rowFor(const TransferRecord& record)
     setItem(0, 0, device.release());
     auto name = QString::fromStdString(record.display_name);
     if (record.file_count > 1) name = tr("%1 等 %2 个文件").arg(name).arg(record.file_count);
-    if (name.isEmpty()) name = record.file_count ? tr("文件") : tr("剪贴板");
+    if (name.isEmpty()) name = record.clipboard ? tr("剪贴板") : tr("文件");
     auto content = std::make_unique<QTableWidgetItem>(name);
     content->setToolTip(name);
     setItem(0, 1, content.release());
@@ -51,7 +52,7 @@ TransferPanel::Row& TransferPanel::rowFor(const TransferRecord& record)
 void TransferPanel::updateTransfer(const TransferRecord& record, std::uint64_t bytes)
 {
     auto& row = rowFor(record);
-    if (record.total_bytes) {
+    if (!row.complete && record.total_bytes) {
         const auto percentage = std::min(100.0L, 100.0L * bytes / record.total_bytes);
         row.progress->setValue(static_cast<int>(percentage));
     }
@@ -60,8 +61,28 @@ void TransferPanel::updateTransfer(const TransferRecord& record, std::uint64_t b
 void TransferPanel::complete(const TransferRecord& record)
 {
     auto& row = rowFor(record);
-    if (record.status == "ok") row.progress->setValue(100);
-    row.status->setText(record.status == "ok" ? tr("已完成") :
-                        record.status == "partial" ? tr("已中断") : tr("失败"));
+    if (record.status == "ok" || record.status == "committed_unconfirmed") row.progress->setValue(100);
+    row.status->setText(transferStatus(record.status));
     row.status->setToolTip(QString::fromStdString(record.error));
+    if (row.complete) return;
+    row.complete = true;
+    completed_.push_back(record.id);
+    if (completed_.size() > completedLimit) {
+        const auto oldest = rows_.find(completed_.front());
+        removeRow(oldest->second.status->row());
+        rows_.erase(oldest);
+        completed_.pop_front();
+    }
+}
+
+void TransferPanel::discardIncomplete()
+{
+    for (auto it = rows_.begin(); it != rows_.end();) {
+        if (it->second.complete) {
+            ++it;
+        } else {
+            removeRow(it->second.status->row());
+            it = rows_.erase(it);
+        }
+    }
 }

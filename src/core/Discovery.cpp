@@ -1,5 +1,6 @@
 #include "core/Network.h"
 #include "core/Discovery.h"
+#include "core/DiscoveryTransport.h"
 #include "DataTransfer/UdpBroadcast.h"
 
 #ifdef _WIN32
@@ -9,10 +10,8 @@
 #include <net/if.h>
 #endif
 
-#include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <iostream>
 #include <memory>
 #include <set>
 
@@ -21,11 +20,8 @@ namespace {
 using LSX_LIB::DataTransfer::UdpBroadcast;
 using Clock = std::chrono::steady_clock;
 
-struct Interface {
-    std::uint32_t address;
-    std::uint32_t broadcast;
-    bool multicast;
-};
+using Interface = detail::DiscoveryInterface;
+using Transport = detail::DiscoveryTransport;
 
 std::string addressText(std::uint32_t address)
 {
@@ -81,14 +77,14 @@ std::vector<Interface> interfaces()
     return result;
 }
 
-class DiscoverySocket : public UdpBroadcast {
+class DiscoverySocket final : public UdpBroadcast, public Transport {
 public:
     DiscoverySocket() : UdpBroadcast(Discovery::kDiscoveryPort)
     {
         inet_pton(AF_INET, Discovery::kMulticastGroup, &group_);
     }
 
-    void listen()
+    void listen() override
     {
         const int reuse = 1;
         sockaddr_in local{};
@@ -103,51 +99,41 @@ public:
             throw std::runtime_error("无法绑定 UDP 发现端口 45678");
     }
 
-    void broadcast(const Bytes& message, const std::vector<Interface>& local)
+    std::vector<Interface> adapters() override { return interfaces(); }
+
+    bool selectInterface(std::uint32_t address) override
     {
-        std::set<std::uint32_t> broadcasted;
-        std::set<std::uint32_t> current;
-        for (const auto& adapter : local) {
-            if (adapter.broadcast && broadcasted.insert(adapter.broadcast).second)
-                sendTo(message, adapter.broadcast);
-            if (!adapter.multicast || !current.insert(adapter.address).second) continue;
-            if (joined_.count(adapter.address) == 0 && membership(adapter.address, IP_ADD_MEMBERSHIP))
-                joined_.insert(adapter.address);
-            in_addr outgoing{};
-            outgoing.s_addr = adapter.address;
-            if (setsockopt(sockfd, IPPROTO_IP, IP_MULTICAST_IF,
-                           reinterpret_cast<const char*>(&outgoing), sizeof(outgoing)) == 0)
-                sendTo(message, group_.s_addr);
-        }
-        for (auto it = joined_.begin(); it != joined_.end();) {
-            if (current.count(*it)) ++it;
-            else {
-                membership(*it, IP_DROP_MEMBERSHIP);
-                it = joined_.erase(it);
-            }
-        }
-        sendTo(message, htonl(INADDR_BROADCAST));
+        in_addr outgoing{};
+        outgoing.s_addr = address;
+        return setsockopt(sockfd, IPPROTO_IP, IP_MULTICAST_IF,
+                          reinterpret_cast<const char*>(&outgoing), sizeof(outgoing)) == 0;
     }
 
-    void sendTo(const Bytes& message, std::uint32_t address,
-                std::uint16_t port = Discovery::kDiscoveryPort)
+    bool sendTo(const Bytes& message, std::uint32_t address, std::uint16_t port) override
     {
         sockaddr_in endpoint{};
         endpoint.sin_family = AF_INET;
         endpoint.sin_port = htons(port);
         endpoint.sin_addr.s_addr = address;
         // 网卡可能刚下线。其他网卡仍会继续发出发现报文。
-        sendto(sockfd, reinterpret_cast<const char*>(message.data()), static_cast<int>(message.size()),
-               0, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint));
+        const auto count = sendto(sockfd, reinterpret_cast<const char*>(message.data()),
+                                  static_cast<int>(message.size()), 0,
+                                  reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint));
+        return count >= 0 && static_cast<std::size_t>(count) == message.size();
     }
 
-    int receiveFrom(Bytes& buffer, sockaddr_in& source)
+    int receiveFrom(Bytes& buffer, std::uint32_t& address, std::uint16_t& port) override
     {
+        sockaddr_in source{};
         socklen_t length = sizeof(source);
         const auto count = recvfrom(sockfd, reinterpret_cast<char*>(buffer.data()),
                                     static_cast<int>(buffer.size()), 0,
                                     reinterpret_cast<sockaddr*>(&source), &length);
-        if (count >= 0) return static_cast<int>(count);
+        if (count >= 0) {
+            address = source.sin_addr.s_addr;
+            port = ntohs(source.sin_port);
+            return static_cast<int>(count);
+        }
 #ifdef _WIN32
         const int error = WSAGetLastError();
         if (error == WSAETIMEDOUT || error == WSAEWOULDBLOCK || error == WSAEMSGSIZE ||
@@ -159,8 +145,9 @@ public:
     }
 
 private:
-    bool membership(std::uint32_t address, int operation)
+    bool membership(std::uint32_t address, bool join) override
     {
+        const int operation = join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP;
         ip_mreq group{};
         group.imr_multiaddr = group_;
         group.imr_interface.s_addr = address;
@@ -169,57 +156,181 @@ private:
     }
 
     in_addr group_{};
-    std::set<std::uint32_t> joined_;
 };
+
+void fail(Discovery::Status& status, const std::string& reason)
+{
+    ++status.failures;
+    status.error = reason;
+}
+
+void sendPacket(Transport& socket, Discovery::Status& status, const Bytes& bytes,
+                std::uint32_t address, std::uint16_t port = Discovery::kDiscoveryPort)
+{
+    if (socket.sendTo(bytes, address, port)) ++status.sent;
+    else fail(status, "发现报文发送失败：" + addressText(address));
+}
+
+Discovery::Status broadcast(Transport& socket, const Bytes& announcement,
+                            std::set<std::uint32_t>& joined, const std::atomic<bool>& stop)
+{
+    Discovery::Status status;
+    status.running = true;
+    const auto local = socket.adapters();
+    status.interfaces = local.size();
+    if (local.empty()) fail(status, "未找到可用的 IPv4 局域网网卡");
+    std::set<std::uint32_t> broadcasted, current;
+    in_addr group{};
+    inet_pton(AF_INET, Discovery::kMulticastGroup, &group);
+    for (const auto& adapter : local) {
+        if (stop) return status;
+        if (adapter.broadcast && broadcasted.insert(adapter.broadcast).second)
+            sendPacket(socket, status, announcement, adapter.broadcast);
+        if (!adapter.multicast || !current.insert(adapter.address).second) continue;
+        if (!joined.count(adapter.address)) {
+            if (socket.membership(adapter.address, true)) joined.insert(adapter.address);
+            else fail(status, "发现组播入组失败：" + addressText(adapter.address));
+        }
+        if (socket.selectInterface(adapter.address))
+            sendPacket(socket, status, announcement, group.s_addr);
+        else fail(status, "发现组播出口选择失败：" + addressText(adapter.address));
+    }
+    for (auto it = joined.begin(); it != joined.end();) {
+        if (current.count(*it)) ++it;
+        else {
+            if (!socket.membership(*it, false))
+                fail(status, "发现组播退组失败：" + addressText(*it));
+            it = joined.erase(it);
+        }
+    }
+    if (!stop && !broadcasted.count(htonl(INADDR_BROADCAST)))
+        sendPacket(socket, status, announcement, htonl(INADDR_BROADCAST));
+    return status;
+}
 } // namespace
 
 Discovery::~Discovery() { stop(); }
 
+bool Discovery::running() const
+{
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    return status_.running;
+}
+
+Discovery::Status Discovery::status() const
+{
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    return status_;
+}
+
+bool Discovery::onWorker() const
+{
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    return workerId_ == std::this_thread::get_id();
+}
+
+void Discovery::publish(const Status& value)
+{
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    status_ = value;
+}
+
+void Discovery::finish(const std::string& reason)
+{
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    workerId_ = {};
+    status_.running = false;
+    if (!reason.empty()) fail(status_, reason);
+}
+
 void Discovery::start(const DeviceInfo& self, Found onFound)
 {
+    if (onWorker()) throw std::logic_error("发现回调内不能重启发现服务");
     stop();
-    initializeNetworking();
-    auto listener = std::make_unique<DiscoverySocket>();
-    listener->listen();
-    stop_ = false;
-    announce_ = true;
-    worker_ = std::thread([this, self, onFound = std::move(onFound), listener = std::move(listener)] {
-        try {
-            const auto announcement = encodeFrame(MsgType::Announce, encode(self));
-            const auto response = encodeFrame(MsgType::AnnounceAck, encode(self));
-            auto next = Clock::now();
-            Bytes buffer(65536);
-            while (!stop_) {
-                if (announce_.exchange(false) || Clock::now() >= next) {
-                    listener->broadcast(announcement, interfaces());
-                    next = Clock::now() + std::chrono::seconds(2);
-                }
-                std::vector<std::uint32_t> targets;
-                {
-                    std::lock_guard<std::mutex> lock(probeMutex_);
-                    targets.swap(probes_);
-                }
-                for (const auto target : targets) listener->sendTo(announcement, target);
-
-                sockaddr_in source{};
-                const int count = listener->receiveFrom(buffer, source);
-                if (count == 0) continue;
-                if (count < 0) throw std::runtime_error("UDP 发现接收失败");
-                Frame frame;
-                DeviceInfo peer;
-                if (count > 512 || !decodeFrame(Bytes(buffer.begin(), buffer.begin() + count), frame) ||
-                    (frame.type != MsgType::Announce && frame.type != MsgType::AnnounceAck) ||
-                    !decode(frame.payload, peer) || peer.device_id == self.device_id) continue;
-                peer.ip = addressText(source.sin_addr.s_addr);
-                if (peer.ip.empty()) continue;
-                onFound(peer);
-                if (frame.type == MsgType::Announce)
-                    listener->sendTo(response, source.sin_addr.s_addr, ntohs(source.sin_port));
+    publish({});
+    try {
+        initializeNetworking();
+        const auto identity = encode(self);
+        auto listener = factory_ ? factory_() : std::make_unique<DiscoverySocket>();
+        if (!listener) throw std::runtime_error("无法创建设备发现服务");
+        listener->listen();
+        stop_ = false;
+        announce_ = true;
+        Status initial;
+        initial.running = true;
+        publish(initial);
+        worker_ = std::thread([this, deviceId = self.device_id, onFound = std::move(onFound),
+                               listener = std::move(listener), identity] {
+            {
+                std::lock_guard<std::mutex> lock(statusMutex_);
+                workerId_ = std::this_thread::get_id();
             }
-        } catch (const std::exception& error) {
-            std::cerr << "设备发现停止：" << error.what() << '\n';
+            try {
+                run(*listener, deviceId, identity, onFound);
+                finish();
+            } catch (const std::exception& error) {
+                finish(error.what());
+            } catch (...) {
+                finish("设备发现异常停止");
+            }
+        });
+    } catch (const std::exception& error) {
+        finish(error.what());
+        throw;
+    }
+}
+
+void Discovery::run(Transport& listener, const std::string& deviceId,
+                    const Bytes& identity, const Found& onFound)
+{
+    const auto announcement = encodeFrame(MsgType::Announce, identity);
+    const auto response = encodeFrame(MsgType::AnnounceAck, identity);
+    auto next = Clock::now();
+    Bytes buffer(65536);
+    Status cycle;
+    std::set<std::uint32_t> joined;
+    while (!stop_) {
+        if (announce_.exchange(false) || Clock::now() >= next) {
+            cycle = broadcast(listener, announcement, joined, stop_);
+            publish(cycle);
+            next = Clock::now() + std::chrono::seconds(2);
         }
-    });
+        std::vector<std::uint32_t> targets;
+        {
+            std::lock_guard<std::mutex> lock(probeMutex_);
+            targets.swap(probes_);
+        }
+        for (const auto target : targets) {
+            if (stop_) break;
+            sendPacket(listener, cycle, announcement, target);
+        }
+        if (!targets.empty()) publish(cycle);
+        if (stop_) break;
+
+        std::uint32_t source = 0;
+        std::uint16_t port = 0;
+        const int count = listener.receiveFrom(buffer, source, port);
+        if (stop_) break;
+        if (count == 0) continue;
+        if (count < 0) throw std::runtime_error("UDP 发现接收失败");
+        Frame frame;
+        DeviceInfo peer;
+        if (count > 512 || !decodeFrame(Bytes(buffer.begin(), buffer.begin() + count), frame) ||
+            (frame.type != MsgType::Announce && frame.type != MsgType::AnnounceAck) ||
+            !decode(frame.payload, peer) || peer.device_id == deviceId) continue;
+        peer.ip = addressText(source);
+        if (peer.ip.empty()) continue;
+        try {
+            if (onFound) onFound(peer);
+        } catch (const std::exception& error) {
+            fail(cycle, std::string("设备发现回调失败：") + error.what());
+        } catch (...) {
+            fail(cycle, "设备发现回调失败");
+        }
+        if (!stop_ && frame.type == MsgType::Announce)
+            sendPacket(listener, cycle, response, source, port);
+        publish(cycle);
+    }
 }
 
 void Discovery::probe(const std::string& ip)
@@ -233,7 +344,8 @@ void Discovery::probe(const std::string& ip)
 
 void Discovery::stop()
 {
-    stop_ = true;
+    requestStop();
+    if (onWorker()) return;  // 回调只发出停止请求，所有者负责 join。
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(probeMutex_);
     probes_.clear();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -9,6 +10,7 @@ namespace lsx::transfer {
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t frameHeaderSize = 5;
 constexpr std::size_t maxFrameSize = 4 * 1024 * 1024;
+constexpr std::size_t frameTagSize = 32; // HMAC-SHA256, included in the transmitted length
 constexpr std::size_t chunkSize = 256 * 1024;
 constexpr std::size_t maxFiles = 10000;
 
@@ -48,6 +50,15 @@ struct OfferAck { std::vector<std::uint64_t> offsets; };
 struct ChunkAck { std::uint64_t next = 0; };
 struct Frame { MsgType type; Bytes payload; };
 
+// Port 0 is allowed before binding, but never for an announced identity.
+void checkWireIdentity(const DeviceInfo&);
+// Preflight using UTF-8 names and fixed-width SHA-256 text, before reading file contents.
+void checkOfferBudget(const std::vector<FileEntry>& files);
+// Error frames are authenticated but not encrypted. Never send local diagnostics.
+Bytes peerErrorPayload(const std::string& localMessage);
+// Inbound error text reaches the terminal and the history database; drop control bytes.
+std::string peerErrorText(const Bytes& payload);
+
 Bytes encode(const DeviceInfo&);
 Bytes encode(const Offer&);
 Bytes encode(const Chunk&);
@@ -59,6 +70,8 @@ bool decode(const Bytes&, Chunk&);
 bool decode(const Bytes&, OfferAck&);
 bool decode(const Bytes&, ChunkAck&);
 Bytes encodeFrame(MsgType, const Bytes&);
+// v1 authenticates the untagged frame followed by the little-endian sequence number.
+Bytes frameMacInput(MsgType, const Bytes&, std::uint64_t sequence);
 bool decodeHeader(const Bytes&, MsgType&, std::uint32_t&);
 bool decodeFrame(const Bytes&, Frame&);
 std::int64_t nowMs();

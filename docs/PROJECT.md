@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-lsx-transfer 面向能够通过 IPv4 互访的设备。桌面版和 CLI 共用传输核心。支持普通文件批量传输、文本剪贴板、加密、文件校验、断点续传和历史记录。v1.1.0 的二进制包面向 Windows x64 和 Manjaro x86_64。Windows 原生验证使用 VirtualBox Windows 10 客体，Manjaro 是宿主机。
+lsx-transfer 面向能够通过 IPv4 互访的设备。桌面版和 CLI 共用传输核心。支持普通文件批量传输、文本剪贴板、加密、文件校验、断点续传和历史记录。v1.1.0 的二进制包面向 Windows x64 和 Manjaro x86_64。既有 v1.1.0 发布版的 Windows 原生验证使用 VirtualBox Windows 10 客体，Manjaro 是宿主机。本次审查修复快照不沿用该验收结论。
 
 ## 桌面版使用
 
@@ -11,6 +11,8 @@ lsx-transfer 面向能够通过 IPv4 互访的设备。桌面版和 CLI 共用�
 3. 「发送剪贴板」读取当前的文本剪贴板。单次上限为 256 KiB。Windows 客体通过系统剪贴板 API 收发文本。
 4. 接收端在接收目录中按批次建子目录。文件传输中断时，使用同一发送端配置并按同样的顺序重发内容相同的文件，接收端会报告已有的断点。全部文件通过 SHA-256 校验后，批次才会出现在接收目录的正式子目录中。
 5. 在「传输队列」看当次进度，在「历史记录」看已保存的传输结果。
+
+**遇到“未确认”时如何操作？** 接收端 `committed_unconfirmed` 表示文件已发布或剪贴板已应用，但最终确认没有送达；发送端 `unconfirmed` 表示不知道对方是否已完成。先向对方核对结果。文件可用同一份内容按原顺序重发核验；不要自动重放剪贴板。发送期间请勿修改源文件。接收目录和暂存目录应仅供可信账户使用；暂存批次含额外文件时会拒绝发布，先人工备份核对，不要直接删除。批次提交不是源文件快照，也不代表突然断电仍能保留所有数据。
 
 ### 文件传输模式
 
@@ -31,7 +33,7 @@ lsx-transfer 面向能够通过 IPv4 互访的设备。桌面版和 CLI 共用�
 
 - **设备列表为空**。先确认两端应用正在运行，再点击「刷新」。确认 Windows 防火墙允许该应用在可信网络接收流量。跨子网、隔离 Wi-Fi、部分 VPN 和 VirtualBox NAT 会影响广播；只要对端 IPv4 和端口可达，也可以使用「本机地址」与「IP 直连」。
 - **虚拟机里能上网，但主客机找不到**。用主机专用网卡让两端进入可互访的网段，或使用允许主客机互访的桥接网卡。测试时保持应用端口和防火墙规则一致。
-- **设备可见但发送失败**。逐项核对对端监听状态、端口和共享密钥。发现报文不参与密钥验证，连接后的传输会验证密钥。接收端会拒绝未经确认的请求。
+- **设备可见但发送失败**。逐项核对对端监听状态、端口和共享密钥。发现报文不参与密钥验证，连接后的传输会验证密钥。未配置密钥的桌面端不会对外公告；`--discover` 的诊断实例不作为正常发送目标。接收端会拒绝未经确认的请求。
 - **TCP 能用，HRUFT 失败**。确认两端均包含 UDT4，并放行接收端对应 UDP 端口。应用重启监听后，UDT4 可能短时占用原端口，后台会自动重试。
 - **同机演示**。通过 `LSX_TRANSFER_CONFIG` 给两个实例指定不同配置文件，端口也应不同。`45678` 留给设备发现。
 
@@ -58,6 +60,10 @@ printf '%s' '局域网剪贴板' | ./build/lsx-transfer-cli --clipboard 192.168.
 
 `--listen --accept` 为当前监听进程启用自动接收已认证请求。CLI 接收剪贴板时写入标准输出。Windows CLI 使用同名 `.exe`，剪贴板命令从标准输入读取 UTF-8。CLI 文件模式由配置中的 `[transfer]` → `transport` 决定。
 
+- `--listen` 的状态和诊断写入标准错误；标准输出只包含收到的 UTF-8 文本，每条追加一个 LF。多行内容或自动化程序可用 `--listen --framed`：每条为 4 字节大端长度，随后是指定字节数的原文，不加 LF。
+- `--listen --no-discovery` 关闭设备发现，仍可从另一台机器用 IP 直连。`--listen --loopback-only` 只监听本机回环地址，并关闭设备发现。调试脚本时优先选择后者。
+- 路径以 `-` 开头时，用 `--` 结束选项，例如 `--send 127.0.0.1 45679 -- -notes.txt` 或 `--listen --accept --loopback-only -- -inbox`。显式传给 CLI 的相对路径以当前工作目录为准。
+
 ## 配置和数据
 
 Linux 默认使用 `$XDG_DATA_HOME/lsx-transfer`，未设置时使用 `~/.local/share/lsx-transfer`。Windows 默认使用 `%APPDATA%\lsx-transfer`。该目录下保存 `settings.ini`、`history.db` 和默认的 `received/`。配置文件可通过 `LSX_TRANSFER_CONFIG` 另行指定，接收和历史的位置由配置决定。共享密钥保存在本机配置文件中，分享排障信息时请删去该字段。
@@ -67,18 +73,26 @@ Linux 默认使用 `$XDG_DATA_HOME/lsx-transfer`，未设置时使用 `~/.local/
 | `[device] name / tcp_port` | 本机主机名 / 45679 |
 | `[device] id` | 首次启动生成，供设备识别及续传 |
 | `[transfer] transport` | `tcp`，也可设为 `hruft` |
-| `[transfer] chunk_size / max_parallel` | 262144 字节 / 3 个并发 |
+| `[transfer] chunk_size / max_parallel` | 262144 字节（1–262144）/ 3 个并发（1–32） |
 | `[transfer] auto_accept / compression` | `false` / `deflate`，压缩也可设为 `gzip` |
 | `[transfer] destination` | 默认数据目录下的 `received/` |
 | `[security] require_encryption / shared_key_b64` | `true` / 两端相同的 32 字节 Base64 密钥 |
 | `[history] db_path` | 默认数据目录下的 `history.db` |
+
+配置升级注意事项：
+
+- `destination`、`db_path` 与桌面版目录输入支持开头的 `~`，相对路径按 INI 文件的父目录解析。若旧配置依赖启动目录，请先写回原来的绝对路径；不会自动搬迁历史库或已接收文件。端口 45678 留给发现服务，不可新选；历史配置使用该端口仅限 TCP。
+- 保存时使用同名 `.lock` 辅助文件；留在磁盘上是正常现象。同一字段被另一个实例改动时请重新加载后再保存。前后带空格、包含可能被解析为注释的 ` #` 或 ` ;` 的名称、路径按字段编码，旁边有 `<字段名>_encoding = base64`。手工改回原文时一并移除该标记。Base64 不是加密。
+- 历史只存摘要，不保存剪贴板正文或额外的显示名；不需要迁移历史数据库。共享密钥应按敏感信息保护。
 
 ## 代码结构
 
 | 路径 | 职责 |
 | --- | --- |
 | `src/gui/` | Qt Widgets 界面、设备选择、系统剪贴板、进度和历史表格 |
+| `src/gui/TransferStatus.h` | 传输状态到界面文案的映射（含 `unconfirmed`） |
 | `src/cli/` | 命令行入口、监听与诊断 |
+| `src/DiscoveryRole.h` | 识别 CLI 探测用的 `probe-` 设备标识 |
 | `src/core/Discovery.*` | 枚举 IPv4 网卡、按网卡广播和多播、单播应答 |
 | `src/core/Transfer.*` | 配对会话、文件分块、断点、并发、批次校验与发布 |
 | `src/core/TcpSocket.*`、`UdtSocket.*` | TCP 和 UDT4 流式传输 |
@@ -88,9 +102,13 @@ Linux 默认使用 `$XDG_DATA_HOME/lsx-transfer`，未设置时使用 `~/.local/
 
 发现和传输数据走独立端口。传输会话用共享密钥完成认证，默认对文件内容和文本剪贴板加密。关闭加密时帧仍做 HMAC 认证。设备发现公告和文件清单为明文。收端先写暂存文件，按批次加锁，校验后发布文件。桌面界面通过 Qt 队列接收核心回调。
 
+**两端都保留 `require_encryption=true`。** v1 在发送正文前不协商策略；即使接收方拒绝未加密的内容，也不能撤回已上网的数据。出现 `E_ENCRYPTION` 应打开发送端加密，不要关闭接收端要求。详见[协议、错误提示与跨版本边界](PROTOCOL_V1.md)。
+
+接入核心时，接收回调在工作线程执行。可从回调调用 `requestStop()`；此时 `stop()` 也只请求停止。应在所有者线程调用 `stop()` 等待工作线程和回调完成，另行等待应用自己启动的发送任务。不要在自身回调里销毁管理器或重新开始监听。TCP 默认一次确认一个分块，嵌入式调用者可在两端兼容性验证后用 `TransferOptions::tcp_window` 选择 1–8；该字段不是 INI 开关。UDT 传输窗口不由此控制。
+
 ## 从源码构建
 
-构建需要 CMake、支持 C++17 的编译器及 Ninja。桌面版需要 Qt 6 Widgets，Linux 需要 OpenSSL 开发库。发布构建依赖 liblsx v0.8.0 和 UDT4 的固定提交。可将源码放在项目旁边，也可用 `LIBLSX_ROOT` 和 `UDT_ROOT` 指定路径。[liblsx v0.8.0](https://github.com/jinbilianshao99/liblsx/tree/v0.8.0) · [UDT4 固定提交](https://github.com/jinbilianshao99/udt4/tree/82e1832dca04260a0539861ecebafe19cb2a3c93)
+构建需要 CMake ≥ 3.16、支持 C++17 的编译器及 Ninja；具体 Qt SDK 可能要求更高的 CMake 版本。桌面版需要 Qt 6 Widgets，Linux 需要 OpenSSL 开发库。发布构建依赖 liblsx v0.8.0 和 UDT4 的固定提交。可将源码放在项目旁边，也可用 `LIBLSX_ROOT` 和 `UDT_ROOT` 指定路径。[liblsx v0.8.0](https://github.com/jinbilianshao99/liblsx/tree/v0.8.0) · [UDT4 固定提交](https://github.com/jinbilianshao99/udt4/tree/82e1832dca04260a0539861ecebafe19cb2a3c93)
 
 ### Linux
 
@@ -100,14 +118,31 @@ cmake --build build
 ./build/lsx-transfer
 ```
 
-`-DBUILD_GUI=OFF` 只构建 CLI，`-DENABLE_HRUFT=OFF` 则构建无 UDT4 版本。Linux 优先使用 liblsx 随附的对应架构 SQLite 静态库。
+`-DBUILD_GUI=OFF` 只构建 CLI，`-DENABLE_HRUFT=OFF` 则构建无 UDT4 版本。Linux 的开发构建需要以下三种 SQLite 来源之一，配置输出会显示实际选择：
+
+1. 显式传入 `-DSQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation`，同一目录必须同时包含 `sqlite3.c` 和 `sqlite3.h`；
+2. 否则优先使用完整 liblsx 所附目标架构的 SQLite 静态库与头文件；
+3. 精简源码不带此库时安装系统开发包，如 Debian/Ubuntu 的 `libsqlite3-dev`。只有运行库不够。
+
+### 发布配置（不是发布操作）
+
+用干净的外部构建目录和文档所列两个固定提交的洁净 Git 检出；发布检查不接受混用外部 `LIBLSX_LIBRARY`。Linux 要求上述随附 SQLite、Qt 6 Widgets 与 Qt Test、Python 3 及 OpenSSL。示例：
+
+```sh
+cmake -C cmake/release.cmake -S . -B build-release -G Ninja \
+  -DLIBLSX_ROOT=/path/to/liblsx -DUDT_ROOT=/path/to/udt4
+cmake --build build-release
+(cd build-release && ctest --output-on-failure)
+```
+
+`-C cmake/release.cmake` 对新的构建目录启用 `LSX_RELEASE_CHECKS`。缺 GUI、测试、HRUFT 或依赖提交不符将中止配置。`build-manifest.txt` 记录目标、编译器、依赖、开关、SQLite 摘要和测试名。核对后再验收实机；记录测试入口不表示运行成功。普通开发构建允许切换依赖，请自行保证外部静态库与头文件和目标 ABI 匹配。
 
 ### Windows x64 便携版
 
 使用同一 ABI 的 LLVM MinGW UCRT 工具链、Windows Qt 6.12 LLVM MinGW SDK 和对应的 C++ 运行时。跨编译还需要同版本的 Linux Qt 工具与 SQLite amalgamation，后者目录中须有 `sqlite3.c` 和 `sqlite3.h`。[Qt SDK 目录](https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6120/qt6_6120_llvm_mingw/) · [SQLite 下载页](https://sqlite.org/download.html)
 
 ```sh
-cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -C cmake/release.cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-mingw.cmake \
   -DMINGW_ROOT=/path/to/llvm-mingw-ucrt \
   -DSQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation \
@@ -120,16 +155,20 @@ cmake -DBUILD_DIR=build-mingw -DQT_SDK_DIR=/path/to/Qt-llvm-mingw \
   -P cmake/package-windows.cmake
 ```
 
-把 `build-mingw/portable/` 中的文件一起分发。Windows 用户解包后运行目录里的 `lsx-transfer.exe`。只构建 CLI 可以加 `-DBUILD_GUI=OFF`，并省略 Qt 路径参数。
+发布配置对 Windows 要求 Qt 6.12.0 与 SQLite 3.55.0。打包会核对 Qt SDK 的 `sbom/qtbase-6.12.0.spdx`、`config_qtbase.opt` 和 `config_qtbase.summary`，用支持 PE 的 objdump 检查已复制 EXE/DLL 的静态导入（可指定 `-DPE_OBJDUMP=/path/to/llvm-objdump`），生成 `SHA256SUMS` 后才改名为 `build-mingw/portable/`。旧输出须先移走，脚本不会覆盖或清空它。缺少系统 DLL 识别项需人工核对，不可通过复制不明 DLL 绕开检查。运行时动态加载的插件仍需实机验收。
+
+Windows 用户解包后运行目录里的 `lsx-transfer.exe`。开发包需显式指定 `-DLSX_DEVELOPMENT_PACKAGE=ON`，输出 `portable-dev/`，不能作为发布包。只开发 CLI 时省略 `-C cmake/release.cmake`、Qt 路径和打包步骤，加 `-DBUILD_GUI=OFF`。
 
 ## 测试和发布
 
 ```sh
-ctest --test-dir build --output-on-failure
-python3 tests/discovery_process.py ./build/lsx-transfer-cli
-./build/lsx-transfer-gui-test
+(cd build && ctest --output-on-failure)
+./build/lsx-transfer-cli --selftest
+./build/lsx-transfer-tests Protocol.Roundtrip
 ```
 
-需要允许本机占用测试用 TCP 和 UDP 端口。Qt Test 可用时注册 GUI 测试，CTest 默认离屏运行，也可在实际桌面直接运行 GUI 测试程序。测试覆盖协议边界、压缩与认证、空文件、多文件、并发、传输中断恢复、长路径、剪贴板、配置与历史。
+默认测试使用临时目录和回环连接，GUI 在 Qt offscreen 平台使用内存剪贴板和模拟对端。开发模式缺 Qt Test 或 Python 3 时可跳过相应分组；跨编译不运行目标 CLI 进程脚本，需在目标机另测。用 `(cd build && ctest -N)` 核对当前入口；HRUFT 构建应有独立的 `hruft` 用例。GUI 测试还需要 offscreen 平台插件，不能只靠 Windows 便携包中的 qwindows 插件。
+
+**真实发现测试默认关闭。** 只在已授权的隔离网络用单独构建目录配置 `-DLSX_ENABLE_LAN_TEST=ON`，再构建并在该目录运行 `ctest -L lan --output-on-failure`。它会使用真实 UDP 广播/多播；开启该开关后，同目录不加筛选的 CTest 也会运行该项。
 
 发布前同时检查源码、Windows 便携包和 Manjaro 归档。验证真实 Windows 与 Linux 之间能双向发现，TCP、HRUFT 和文本剪贴板能双向发送。对每个归档生成 SHA-256，并核对 GitHub Release 上的文件摘要。Qt 对应源码和第三方许可随发布提供。

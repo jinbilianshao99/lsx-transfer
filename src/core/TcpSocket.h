@@ -43,18 +43,24 @@ public:
     }
 
     static TcpSocket connectTo(const DeviceInfo& peer, const std::atomic<bool>* cancel);
-    static TcpSocket listener(std::uint16_t port);
+    static TcpSocket listener(std::uint16_t port, BindScope scope = BindScope::All);
+    // 非阻塞；无连接或单条连接失败时返回空，资源压力时短暂退避。
     TcpSocket acceptOne(DeviceInfo& peer, const std::atomic<bool>& stop) const;
     std::uint16_t localPort() const;
     void write(const Bytes& bytes, const std::atomic<bool>* cancel) const;
     Bytes read(std::size_t size, const std::atomic<bool>* cancel,
-               std::chrono::seconds timeout = std::chrono::seconds(90)) const;
+               std::chrono::milliseconds timeout = std::chrono::seconds(90)) const;
+    // 上层可以让同一帧的多次读写共用截止点，避免分段后重新计时。
+    void writeUntil(const Bytes& bytes, const std::atomic<bool>* cancel,
+                    std::chrono::steady_clock::time_point deadline) const;
+    Bytes readUntil(std::size_t size, const std::atomic<bool>* cancel,
+                    std::chrono::steady_clock::time_point deadline) const;
     explicit operator bool() const { return handle_ != invalid; }
 
 private:
     using Clock = std::chrono::steady_clock;
     static TcpSocket create();
-    void nonblocking() const;
+    bool nonblocking() const;
     bool wait(bool writing, int milliseconds) const;
     void waitForIo(bool writing, Clock::time_point deadline, const std::atomic<bool>* cancel) const;
     static bool retry();

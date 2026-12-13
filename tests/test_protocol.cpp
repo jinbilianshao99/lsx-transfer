@@ -63,3 +63,95 @@ LSX_TEST(Protocol, RandomInput)
         decode(bytes, chunkAck);
     }
 }
+
+LSX_TEST(Protocol, V1WireBytes)
+{
+    // Expected bytes are independent of the library's own reader and writer.
+    const Bytes ack{0x21, 8, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1};
+    const Bytes body = encode(ChunkAck{0x0102030405060708ull});
+    LSX_EXPECT_EQ(encodeFrame(MsgType::ChunkAck, body), ack);
+    const Bytes macInput{0x21, 8, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1,
+                         0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11};
+    LSX_EXPECT_EQ(frameMacInput(MsgType::ChunkAck, body, 0x1112131415161718ull), macInput);
+    Frame decoded;
+    ChunkAck confirmation;
+    LSX_EXPECT_TRUE(decodeFrame(ack, decoded) && decode(decoded.payload, confirmation));
+    LSX_EXPECT_EQ(confirmation.next, 0x0102030405060708ull);
+
+    // A UTF-8 name with 130 bytes needs a two-byte LEB128 length prefix.
+    const std::string name = "文" + std::string(127, 'a');
+    const Offer offer{std::string(64, '1'), {{name, 3, std::string(64, '2')}}, 3};
+    Bytes bytes{0x40};
+    bytes.insert(bytes.end(), 64, '1');
+    bytes.insert(bytes.end(), {1, 0x82, 0x01, 0xe6, 0x96, 0x87});
+    bytes.insert(bytes.end(), 127, 'a');
+    bytes.insert(bytes.end(), {3, 0, 0, 0, 0, 0, 0, 0, 0x40});
+    bytes.insert(bytes.end(), 64, '2');
+    bytes.insert(bytes.end(), {3, 0, 0, 0, 0, 0, 0, 0});
+    LSX_EXPECT_EQ(encode(offer), bytes);
+    Offer read;
+    LSX_EXPECT_TRUE(decode(bytes, read));
+    LSX_EXPECT_EQ(read.files.size(), 1u);
+    LSX_EXPECT_EQ(read.files[0].rel_path, name);
+}
+
+LSX_TEST(Protocol, OfferByteBudget)
+{
+    // 75 bytes of header/totals; each file takes 75 bytes plus its UTF-8 name.
+    // 10,000 distinct file names, 344 or 345 bytes each, exactly fill a v1 offer.
+    std::string prefix;
+    for (int i = 0; i < 113; ++i) prefix += "文";
+    Offer batch;
+    for (unsigned i = 0; i < 10000; ++i)
+        batch.files.push_back({prefix + std::to_string(10000 + i) + (i < 4197 ? "a" : ""), 0, {}});
+    checkOfferBudget(batch.files); // no hashing or disk access needed
+    batch.transfer_id.assign(64, '1');
+    for (auto& file : batch.files) file.sha256.assign(64, '2');
+    LSX_EXPECT_EQ(encode(batch).size(), maxFrameSize - frameTagSize);
+    batch.files.back().rel_path += "b";
+    bool split = false;
+    try {
+        checkOfferBudget(batch.files);
+    } catch (const std::runtime_error& error) {
+        split = std::string(error.what()).find("分批") != std::string::npos;
+    }
+    LSX_EXPECT_TRUE(split);
+}
+
+LSX_TEST(Protocol, IdentityBeforeAndAfterBinding)
+{
+    DeviceInfo local{"sample-1", "本机", "", 0, 0};
+    bool awaitingPort = false;
+    try {
+        checkWireIdentity(local);
+    } catch (const std::runtime_error&) {
+        awaitingPort = true;
+    }
+    LSX_EXPECT_TRUE(awaitingPort);
+    local.tcp_port = 45679;
+    DeviceInfo decoded;
+    LSX_EXPECT_TRUE(decode(encode(local), decoded));
+    LSX_EXPECT_EQ(decoded.device_id, local.device_id);
+    LSX_EXPECT_EQ(decoded.name, local.name);
+    LSX_EXPECT_EQ(decoded.tcp_port, local.tcp_port);
+}
+
+LSX_TEST(Protocol, PublicErrorText)
+{
+    const auto first = peerErrorPayload("无法读取文件：接收目录/资料.txt");
+    const auto second = peerErrorPayload("文件读取失败：其他目录/照片.jpg");
+    LSX_EXPECT_EQ(first, second);
+    LSX_EXPECT_EQ(std::string(first.begin(), first.end()), "E_RECEIVE 接收失败，请在接收端查看详情");
+    const auto declined = peerErrorPayload("接收方拒绝剪贴板");
+    LSX_EXPECT_EQ(std::string(declined.begin(), declined.end()), "E_DECLINED 接收方拒绝请求");
+    const auto policy = peerErrorPayload("对端未启用加密");
+    LSX_EXPECT_TRUE(std::string(policy.begin(), policy.end()).find("E_ENCRYPTION ") == 0);
+}
+
+LSX_TEST(Protocol, PeerErrorTextDropsControlBytes)
+{
+    // A key-holding peer controls this text; it is printed and stored, so escapes must not survive.
+    const Bytes hostile{'E', 'R', 'R', '\x1b', '[', '2', 'J', '\r', '\n', '\x07', '\t', 'o', 'k'};
+    LSX_EXPECT_EQ(peerErrorText(hostile), std::string("ERR[2J\tok"));
+    LSX_EXPECT_EQ(peerErrorText({}), std::string());
+}

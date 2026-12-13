@@ -1,4 +1,5 @@
 #include "core/History.h"
+#include "core/FilePath.h"
 #include <sqlite3.h>
 
 #include <mutex>
@@ -31,18 +32,47 @@ std::string text(sqlite3_stmt* stmt, int column)
 } // namespace
 
 struct History::Db {
-    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection{nullptr, sqlite3_close};
+    using Connection = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
+    sqlite3* open();
+    std::filesystem::path path;
+    Connection connection{nullptr, sqlite3_close};
     mutable std::mutex mutex;
 };
 
-History::History(const std::filesystem::path& path) : db_(std::make_unique<Db>())
+History::History(const std::filesystem::path& path, Deferred) : db_(std::make_unique<Db>())
 {
-    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+    db_->path = path;
+}
+
+History::History(const std::filesystem::path& path) : History(path, Deferred{})
+{
+    db_->open();
+}
+
+std::shared_ptr<History> History::lazy(const std::filesystem::path& path)
+{
+    return std::shared_ptr<History>(new History(path, Deferred{}));
+}
+
+// 构造期间或持有 mutex 时调用。初始化失败不保留半打开的连接。
+sqlite3* History::Db::open()
+{
+    if (connection) return connection.get();
+    if (!path.parent_path().empty()) std::filesystem::create_directories(ioPath(path.parent_path()));
+    auto filename = path;
+    const char* vfs = nullptr;
+#ifdef _WIN32
+    // 保留短路径、:memory: 等原有 SQLite 语义。为数据库旁的日志后缀预留空间。
+    if (path != ":memory:" && std::filesystem::absolute(path).native().size() >= 240) {
+        filename = ioPath(path);
+        if (sqlite3_vfs_find("win32-longpath")) vfs = "win32-longpath";
+    }
+#endif
     sqlite3* raw = nullptr;
-    const auto code = sqlite3_open_v2(path.u8string().c_str(), &raw,
+    const auto code = sqlite3_open_v2(filename.u8string().c_str(), &raw,
                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-                                      nullptr);
-    db_->connection.reset(raw);
+                                      vfs);
+    Connection opened(raw, sqlite3_close);
     if (!raw) throw std::runtime_error("无法打开历史数据库");
     check(code, raw);
     check(sqlite3_busy_timeout(raw, 5000), raw);
@@ -54,6 +84,8 @@ History::History(const std::filesystem::path& path) : db_(std::make_unique<Db>()
         );
         CREATE INDEX IF NOT EXISTS idx_transfers_time ON transfers(started_at DESC);
     )SQL", nullptr, nullptr, nullptr), raw);
+    connection = std::move(opened);
+    return raw;
 }
 
 History::~History() = default;
@@ -61,7 +93,7 @@ History::~History() = default;
 void History::add(const TransferRecord& record)
 {
     std::lock_guard<std::mutex> lock(db_->mutex);
-    auto* db = db_->connection.get();
+    auto* db = db_->open();
     auto stmt = prepare(db, R"SQL(
         INSERT INTO transfers (id, direction, peer_name, peer_ip, file_count, total_bytes,
                                status, error, started_at, finished_at)
@@ -87,7 +119,7 @@ void History::add(const TransferRecord& record)
 std::vector<TransferRecord> History::list(unsigned limit) const
 {
     std::lock_guard<std::mutex> lock(db_->mutex);
-    auto* db = db_->connection.get();
+    auto* db = db_->open();
     auto stmt = prepare(db, R"SQL(
         SELECT id, direction, peer_name, peer_ip, file_count, total_bytes,
                status, error, started_at, finished_at
@@ -98,11 +130,17 @@ std::vector<TransferRecord> History::list(unsigned limit) const
     int code;
     while ((code = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         auto* row = stmt.get();
-        records.push_back({text(row, 0), text(row, 1), text(row, 2), text(row, 3),
-                           text(row, 6), text(row, 7),
-                           static_cast<std::size_t>(sqlite3_column_int64(row, 4)),
-                           static_cast<std::uint64_t>(sqlite3_column_int64(row, 5)),
-                           sqlite3_column_int64(row, 8), sqlite3_column_int64(row, 9), {}});
+        auto& record = records.emplace_back();
+        record.id = text(row, 0);
+        record.direction = text(row, 1);
+        record.peer_name = text(row, 2);
+        record.peer_ip = text(row, 3);
+        record.file_count = static_cast<std::size_t>(sqlite3_column_int64(row, 4));
+        record.total_bytes = static_cast<std::uint64_t>(sqlite3_column_int64(row, 5));
+        record.status = text(row, 6);
+        record.error = text(row, 7);
+        record.started_at = sqlite3_column_int64(row, 8);
+        record.finished_at = sqlite3_column_int64(row, 9);
     }
     if (code != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db));
     return records;

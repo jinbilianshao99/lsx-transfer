@@ -16,6 +16,8 @@ else()
     set(default_hruft OFF)
 endif()
 option(ENABLE_HRUFT "Enable HRUFT-style UDT4 file transport" ${default_hruft})
+option(LSX_RELEASE_CHECKS "Require a complete pinned distribution build" OFF)
+option(LSX_ENABLE_LAN_TEST "Run a real two-process LAN discovery test (isolated network only)" OFF)
 include(CTest)
 include(cmake/LiblsxConfig.cmake)
 
@@ -55,15 +57,49 @@ target_compile_definitions(lsx-transfer-cli PRIVATE LSX_TRANSFER_VERSION="${PROJ
 target_link_libraries(lsx-transfer-cli PRIVATE lsx_transfer_core)
 
 if(BUILD_TESTING)
-    add_executable(lsx-transfer-tests "${LIBLSX_ROOT}/tests/test_main.cpp" tests/test_protocol.cpp
+    add_executable(lsx-transfer-tests tests/test_main.cpp tests/test_protocol.cpp tests/test_network.cpp
         tests/test_crypto_roundtrip.cpp tests/test_transfer_loopback.cpp tests/test_history.cpp)
     target_include_directories(lsx-transfer-tests PRIVATE "${LIBLSX_ROOT}/tests")
     target_link_libraries(lsx-transfer-tests PRIVATE lsx_transfer_core)
     add_test(NAME protocol COMMAND lsx-transfer-tests test_protocol.cpp)
     add_test(NAME crypto COMMAND lsx-transfer-tests test_crypto_roundtrip.cpp)
-    add_test(NAME transfer COMMAND lsx-transfer-tests test_transfer_loopback.cpp)
+    add_test(NAME transfer COMMAND lsx-transfer-tests test_transfer_loopback.cpp
+        --exclude=Transfer.HruftFilesAndResume)
+    if(ENABLE_HRUFT)
+        add_test(NAME hruft COMMAND lsx-transfer-tests Transfer.HruftFilesAndResume)
+        set_tests_properties(hruft PROPERTIES TIMEOUT 120 LABELS "loopback;hruft")
+    endif()
+    add_test(NAME network COMMAND lsx-transfer-tests test_network.cpp)
+    set_tests_properties(network PROPERTIES TIMEOUT 30 LABELS loopback)
+    add_test(NAME package_manifest COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_packaging.cmake")
+    if(NOT CMAKE_CROSSCOMPILING)
+        # Runs the built CLI, so a cross-compiled tree cannot execute it.
+        add_test(NAME cli_selftest COMMAND lsx-transfer-cli --selftest)
+        set_tests_properties(cli_selftest PROPERTIES TIMEOUT 30)
+        if(LSX_RELEASE_CHECKS OR LSX_ENABLE_LAN_TEST)
+            find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        else()
+            find_package(Python3 QUIET COMPONENTS Interpreter)
+        endif()
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME cli COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py"
+                $<TARGET_FILE:lsx-transfer-cli>)
+            set_tests_properties(cli PROPERTIES TIMEOUT 60)
+            if(LSX_ENABLE_LAN_TEST)
+                message(WARNING "LAN discovery test enabled: sends real UDP broadcasts and multicast traffic")
+                add_test(NAME discovery_lan COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/discovery_process.py" $<TARGET_FILE:lsx-transfer-cli>)
+                set_tests_properties(discovery_lan PROPERTIES TIMEOUT 20 LABELS lan RUN_SERIAL TRUE)
+            endif()
+        else()
+            message(WARNING "No Python3 interpreter: skipping CLI process tests")
+        endif()
+    elseif(LSX_ENABLE_LAN_TEST)
+        message(FATAL_ERROR "LAN tests require a native build")
+    endif()
     add_test(NAME history COMMAND lsx-transfer-tests test_history.cpp)
-    set_tests_properties(transfer PROPERTIES TIMEOUT 120)
+    set_tests_properties(protocol crypto history package_manifest PROPERTIES TIMEOUT 60)
+    set_tests_properties(transfer PROPERTIES TIMEOUT 120 LABELS loopback)
 endif()
 
 if(MINGW)
@@ -74,7 +110,13 @@ if(MINGW)
 endif()
 
 if(BUILD_GUI)
-    find_package(Qt6 REQUIRED COMPONENTS Widgets)
+    if(LSX_RELEASE_CHECKS AND WIN32)
+        find_package(Qt6 6.12.0 EXACT REQUIRED COMPONENTS Widgets Test)
+    elseif(LSX_RELEASE_CHECKS)
+        find_package(Qt6 REQUIRED COMPONENTS Widgets Test)
+    else()
+        find_package(Qt6 REQUIRED COMPONENTS Widgets)
+    endif()
     add_library(lsx_transfer_widgets STATIC src/gui/MainWindow.cpp src/gui/DeviceListWidget.cpp
         src/gui/TransferPanel.cpp src/gui/HistoryView.cpp src/gui/SystemClipboard.cpp)
     target_link_libraries(lsx_transfer_widgets PUBLIC Qt6::Widgets lsx_transfer_core)
@@ -89,7 +131,9 @@ if(BUILD_GUI)
     endif()
 
     if(BUILD_TESTING)
-        find_package(Qt6 QUIET COMPONENTS Test)
+        if(NOT TARGET Qt6::Test)
+            find_package(Qt6 QUIET COMPONENTS Test)
+        endif()
         if(TARGET Qt6::Test)
             add_executable(lsx-transfer-gui-test tests/test_gui.cpp)
             set_target_properties(lsx-transfer-gui-test PROPERTIES AUTOMOC ON)
@@ -98,7 +142,44 @@ if(BUILD_GUI)
                 target_link_options(lsx-transfer-gui-test PRIVATE -static-libgcc -static-libstdc++)
             endif()
             add_test(NAME gui COMMAND lsx-transfer-gui-test)
-            set_tests_properties(gui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 35)
+            set_tests_properties(gui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60 LABELS loopback)
+        else()
+            message(WARNING "Qt6 Test not available: no GUI tests registered")
         endif()
     endif()
 endif()
+
+get_property(registered_tests DIRECTORY PROPERTY TESTS)
+if(LSX_RELEASE_CHECKS)
+    set(required_tests protocol crypto network transfer history hruft gui package_manifest)
+    if(NOT CMAKE_CROSSCOMPILING)
+        list(APPEND required_tests cli cli_selftest)
+    endif()
+    foreach(entry IN LISTS required_tests)
+        if(NOT entry IN_LIST registered_tests)
+            message(FATAL_ERROR "Missing release test: ${entry}")
+        endif()
+    endforeach()
+endif()
+set(features "GUI=${BUILD_GUI};HRUFT=${ENABLE_HRUFT};TESTING=${BUILD_TESTING};LAN_TEST=${LSX_ENABLE_LAN_TEST}")
+message(STATUS "lsx-transfer: ${features}; release checks=${LSX_RELEASE_CHECKS}")
+message(STATUS "Registered tests: ${registered_tests}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-manifest.txt"
+    "lsx-transfer=${PROJECT_VERSION}
+release_checks=${LSX_RELEASE_CHECKS}
+"
+    "target=${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}
+"
+    "compiler=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}
+"
+    "features=${features}
+tests=${registered_tests}
+"
+    "liblsx=${liblsx_revision}
+udt4=${udt4_revision}
+"
+    "Qt=${Qt6Core_VERSION}
+OpenSSL=${OPENSSL_VERSION}
+"
+    "SQLite=${sqlite_source}
+${sqlite_hashes}")

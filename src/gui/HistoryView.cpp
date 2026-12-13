@@ -1,4 +1,5 @@
 #include "gui/HistoryView.h"
+#include "gui/TransferStatus.h"
 
 #include <QDateTime>
 #include <QHeaderView>
@@ -19,9 +20,8 @@ HistoryView::HistoryView(QWidget* parent) : QTableWidget(0, 5, parent)
     verticalHeader()->hide();
 }
 
-void HistoryView::updateHistory(const History& history)
+void HistoryView::updateHistory(const std::vector<TransferRecord>& records)
 {
-    const auto records = history.list();
     setRowCount(static_cast<int>(records.size()));
     int row = 0;
     for (const auto& record : records) {
@@ -30,7 +30,7 @@ void HistoryView::updateHistory(const History& history)
             record.direction == "send" ? tr("发送") : tr("接收"),
             QString::fromStdString(record.peer_name),
             QLocale().formattedDataSize(static_cast<qint64>(record.total_bytes)),
-            record.status == "ok" ? tr("已完成") : record.status == "partial" ? tr("已中断") : tr("失败")};
+            transferStatus(record.status)};
         for (int column = 0; column < columns.size(); ++column) {
             auto item = std::make_unique<QTableWidgetItem>(columns[column]);
             if (column == 4) item->setToolTip(QString::fromStdString(record.error));

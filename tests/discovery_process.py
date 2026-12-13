@@ -32,4 +32,8 @@ with tempfile.TemporaryDirectory() as directory:
         for _, process in processes:
             process.terminate()
         for _, process in processes:
-            process.wait(timeout=5)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

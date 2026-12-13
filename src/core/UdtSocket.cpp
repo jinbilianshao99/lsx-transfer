@@ -20,8 +20,14 @@ void setOption(UDTSOCKET handle, UDT::SOCKOPT option, const Type& value)
 
 void checkWait(Clock::time_point deadline, const std::atomic<bool>* cancel)
 {
-    if (cancel && *cancel) throw std::runtime_error("传输已取消");
+    detail::checkIoCancellation(cancel);
     if (Clock::now() >= deadline) throw std::runtime_error("HRUFT 操作超时");
+}
+
+void pauseUntil(Clock::time_point deadline, std::chrono::milliseconds interval)
+{
+    const auto next = Clock::now() + interval;
+    std::this_thread::sleep_until(next < deadline ? next : deadline);
 }
 
 bool retryIo()
@@ -78,27 +84,30 @@ UdtSocket UdtSocket::create()
 
 UdtSocket UdtSocket::connectTo(const DeviceInfo& peer, const std::atomic<bool>* cancel)
 {
+    detail::checkIoCancellation(cancel);
     auto socket = create();
     auto address = endpoint(peer.tcp_port);
     if (!peer.tcp_port || inet_pton(AF_INET, peer.ip.c_str(), &address.sin_addr) != 1)
         throw std::runtime_error("请输入有效的 IPv4 地址和端口");
+    detail::checkIoCancellation(cancel);
     if (UDT::connect(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == UDT::ERROR)
         throw udtError("无法连接 HRUFT 对端");
     const auto deadline = Clock::now() + std::chrono::seconds(6);
     for (;;) {
         const auto state = UDT::getsockstate(socket.handle_);
+        detail::checkIoCancellation(cancel);
         if (state == CONNECTED) return socket;
-        if ((cancel && *cancel)) throw std::runtime_error("传输已取消");
         if (state >= BROKEN || Clock::now() >= deadline)
             throw std::runtime_error("HRUFT 连接失败。请确认对端支持弱网模式且允许对应 UDP 端口。");
-        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        pauseUntil(deadline, std::chrono::milliseconds(12));
     }
 }
 
-UdtSocket UdtSocket::listener(std::uint16_t port)
+UdtSocket UdtSocket::listener(std::uint16_t port, BindScope scope)
 {
     auto socket = create();
-    const auto address = endpoint(port);
+    auto address = endpoint(port);
+    if (scope == BindScope::Loopback) address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (UDT::bind(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == UDT::ERROR ||
         UDT::listen(socket.handle_, 12) == UDT::ERROR)
         throw udtError("无法监听 HRUFT UDP 端口");
@@ -111,17 +120,25 @@ UdtSocket UdtSocket::acceptOne(DeviceInfo& peer) const
     int length = sizeof(address);
     UdtSocket socket(UDT::accept(handle_, reinterpret_cast<sockaddr*>(&address), &length));
     if (!socket) {
-        if (retryIo()) return {};
-        throw udtError("接受 HRUFT 连接失败");
+        if (!retryIo()) throw udtError("接受 HRUFT 连接失败");
+        if (UDT::getsockstate(handle_) != LISTENING)
+            throw std::runtime_error("HRUFT 监听已失效");
+        return {};
     }
     char text[INET_ADDRSTRLEN]{};
-    if (inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text))) peer.ip = text;
+    if (!inet_ntop(AF_INET, &address.sin_addr, text, sizeof(text))) return {};
+    peer.ip = text;
     return socket;
 }
 
 void UdtSocket::write(const Bytes& bytes, const std::atomic<bool>* cancel) const
 {
-    const auto deadline = Clock::now() + std::chrono::seconds(90);
+    writeUntil(bytes, cancel, Clock::now() + std::chrono::seconds(90));
+}
+
+void UdtSocket::writeUntil(const Bytes& bytes, const std::atomic<bool>* cancel,
+                           Clock::time_point deadline) const
+{
     std::size_t offset = 0;
     while (offset < bytes.size()) {
         checkWait(deadline, cancel);
@@ -129,14 +146,19 @@ void UdtSocket::write(const Bytes& bytes, const std::atomic<bool>* cancel) const
                                      static_cast<int>(bytes.size() - offset), 0);
         if (count > 0) offset += static_cast<std::size_t>(count);
         else if (count < 0 && !retryIo()) throw udtError("HRUFT 发送失败");
-        else std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        else pauseUntil(deadline, std::chrono::milliseconds(8));
     }
 }
 
 Bytes UdtSocket::read(std::size_t size, const std::atomic<bool>* cancel,
-                      std::chrono::seconds timeout) const
+                      std::chrono::milliseconds timeout) const
 {
-    const auto deadline = Clock::now() + timeout;
+    return readUntil(size, cancel, Clock::now() + timeout);
+}
+
+Bytes UdtSocket::readUntil(std::size_t size, const std::atomic<bool>* cancel,
+                           Clock::time_point deadline) const
+{
     Bytes bytes(size);
     std::size_t offset = 0;
     while (offset < size) {
@@ -146,7 +168,7 @@ Bytes UdtSocket::read(std::size_t size, const std::atomic<bool>* cancel,
         if (count > 0) offset += static_cast<std::size_t>(count);
         else if (count == 0) throw std::runtime_error("HRUFT 对端已断开");
         else if (!retryIo()) throw udtError("HRUFT 接收失败");
-        else std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        else pauseUntil(deadline, std::chrono::milliseconds(8));
     }
     return bytes;
 }

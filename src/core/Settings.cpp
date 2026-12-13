@@ -1,21 +1,81 @@
 #include "core/Settings.h"
 #include "core/Crypto.h"
 #include "core/Discovery.h"
+#include "core/FilePath.h"
 #include "Config/ConfigStore.h"
+#include "Crypto/Hash.h"
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
+#include <chrono>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 
 namespace lsx::transfer {
 namespace fs = std::filesystem;
 using LSX_LIB::Config::ConfigStore;
+namespace crypto = LSX_LIB::Crypto;
 
 namespace {
+
+// 锁的是固定的旁文件，不能锁会被原子替换的 INI，也不能在解锁时删除旁文件。
+class ConfigLock {
+public:
+    explicit ConfigLock(fs::path path)
+    {
+        fs::create_directories(ioPath(path.parent_path()));
+        path += ".lock";
+#ifdef _WIN32
+        const auto native = ioPath(path);
+#else
+        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) throw std::runtime_error("无法打开配置锁");
+#endif
+        for (unsigned i = 0; i < 50; ++i) {
+#ifdef _WIN32
+            handle_ = CreateFileW(native.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle_ != INVALID_HANDLE_VALUE) return;
+            if (GetLastError() != ERROR_SHARING_VIOLATION) throw std::runtime_error("无法打开配置锁");
+#else
+            if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
+            if (errno != EWOULDBLOCK && errno != EINTR) break;
+#endif
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+#ifndef _WIN32
+        ::close(fd_);
+#endif
+        throw std::runtime_error("配置正忙，请稍后再试");
+    }
+    ConfigLock(const ConfigLock&) = delete;
+    ConfigLock& operator=(const ConfigLock&) = delete;
+    ~ConfigLock()
+    {
+#ifdef _WIN32
+        CloseHandle(handle_);
+#else
+        ::close(fd_);
+#endif
+    }
+private:
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
 
 fs::path environmentPath(const char* name)
 {
@@ -30,6 +90,8 @@ fs::path environmentPath(const char* name)
 
 fs::path expandedPath(const std::string& value)
 {
+    if (value != "~" && value.rfind("~/", 0) != 0 && value.rfind("~\\", 0) != 0)
+        return fs::u8path(value);
     auto home = environmentPath(
 #ifdef _WIN32
         "USERPROFILE"
@@ -37,27 +99,202 @@ fs::path expandedPath(const std::string& value)
         "HOME"
 #endif
     );
-    if (home.empty()) home = fs::current_path();
-    if (value == "~") return home;
-    if (value.rfind("~/", 0) == 0 || value.rfind("~\\", 0) == 0)
-        return home / fs::u8path(value.substr(2));
-    return fs::u8path(value);
+    if (home.empty()) throw std::runtime_error("无法展开 ~，请设置用户主目录");
+    return value == "~" ? home : home / fs::u8path(value.substr(2)).relative_path();
 }
 
-bool validValue(const std::string& value)
+void checkText(const std::string& text, const char* field)
 {
-    return value.find_first_of("\r\n") == std::string::npos && value.find('\0') == std::string::npos;
+    if (text.empty() || text.find_first_of("\r\n\0", 0, 3) != std::string::npos)
+        throw std::runtime_error(std::string(field) + " 不能为空或包含换行、NUL");
 }
 
-std::string escapeConfigValue(const std::string& value)
+fs::path configLocation(const fs::path& path)
 {
-    if (!validValue(value)) throw std::runtime_error("配置值不能包含换行或 NUL");
-    for (std::size_t i = 1; i < value.size(); ++i) {
-        if ((value[i] == ';' || value[i] == '#') &&
-            (value[i - 1] == ' ' || value[i - 1] == '\t'))
-            throw std::runtime_error("配置值不能包含空格后紧跟的 # 或 ;");
+    checkText(path.u8string(), "配置路径");
+    return fs::absolute(path).lexically_normal();
+}
+
+fs::path resolve(const fs::path& path, const fs::path& directory, const char* field)
+{
+    const auto value = path.u8string();
+    checkText(value, field);
+    const auto expanded = expandedPath(value);
+    if (expanded.has_root_name() && !expanded.is_absolute())
+        throw std::runtime_error(std::string(field) + " 请提供完整的盘符路径");
+    return (directory / expanded).lexically_normal();
+}
+
+void checkNumbers(std::uint64_t port, std::uint64_t size, std::uint64_t parallel)
+{
+    if (port < 1 || port > 65535) throw std::runtime_error("tcp_port 必须在 1–65535 之间");
+    if (size < 1 || size > chunkSize)
+        throw std::runtime_error("chunk_size 必须在 1–" + std::to_string(chunkSize) + " 之间");
+    if (parallel < 1 || parallel > 32) throw std::runtime_error("max_parallel 必须在 1–32 之间");
+}
+
+void normalize(Settings& s, const fs::path& directory)
+{
+    checkText(s.device.name, "设备名称");
+    if (s.device.name.size() > 255) throw std::runtime_error("设备名称不能超过 255 字节");
+    if (!s.device.device_id.empty()) checkText(s.device.device_id, "设备 ID");
+    if (s.device.device_id.size() > 64) throw std::runtime_error("设备 ID 不能超过 64 字节");
+    checkNumbers(s.device.tcp_port, s.transfer.block_size, s.transfer.max_parallel);
+    if (!s.transfer.key.empty() && s.transfer.key.size() != 32)
+        throw std::runtime_error("共享密钥必须为 32 字节");
+    if (s.transfer.transport != FileTransport::Tcp && s.transfer.transport != FileTransport::Hruft)
+        throw std::runtime_error("传输模式必须为 tcp 或 hruft");
+    s.destination = resolve(s.destination, directory, "接收目录");
+    if (s.history_path != ":memory:")
+        s.history_path = resolve(s.history_path, directory, "历史数据库路径");
+}
+
+// 旧版 ConfigStore 不支持带引号的行内注释转义。只为必要的值增加
+// 明确的编码标志，避免把原本就像 Base64 的普通路径误解码。
+void setText(ConfigStore& cfg, const std::string& section, const std::string& key,
+             const std::string& value)
+{
+    checkText(value, key.c_str());
+    const auto space = [](unsigned char c) { return std::isspace(c) != 0; };
+    bool encode = value.rfind("@lsx:\"", 0) == 0 || space(value.front()) || space(value.back());
+    for (std::size_t i = 1; !encode && i < value.size(); ++i)
+        encode = (value[i] == '#' || value[i] == ';') && space(value[i - 1]);
+    if (encode) {
+        cfg.set(section, key, crypto::base64Encode(value));
+        cfg.set(section, key + "_encoding", std::string("base64"));
+    } else {
+        cfg.set(section, key, value);
+        cfg.remove(section, key + "_encoding");
     }
-    return value;
+}
+
+std::string getText(const ConfigStore& cfg, const std::string& section, const std::string& key,
+                    const std::string& fallback = {})
+{
+    const auto value = cfg.getString(section, key, fallback);
+    // A leftover marker without its value (hand-edited or truncated config) must not be fatal.
+    if (!cfg.has(section, key)) return fallback;
+    const auto encoding = cfg.getString(section, key + "_encoding");
+    if (encoding.empty()) return value;
+    if (encoding == "base64") {
+        const auto bytes = crypto::base64Decode(value);
+        const std::string decoded(bytes.begin(), bytes.end());
+        if (!decoded.empty() && crypto::base64Encode(decoded) == value) return decoded;
+    }
+    throw std::runtime_error(section + "." + key + " 编码无效");
+}
+
+Settings readCurrent(const fs::path& path, ConfigStore& cfg)
+{
+    Settings s;
+    const auto filePath = ioPath(path);
+    if (fs::exists(filePath)) {
+        std::ifstream file(filePath, std::ios::binary);
+        if (!file) throw std::runtime_error("配置读取失败：" + path.u8string());
+        const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        auto loaded = cfg.loadFromString(content);
+        if (loaded.isErr()) throw std::runtime_error("配置读取失败：" + loaded.error());
+    }
+
+    s.device.device_id = getText(cfg, "device", "id");
+    s.device.name = getText(cfg, "device", "name", hostName());
+    // 只有缺项时才采用默认值，不能把非法的数字当作缺项。
+    const auto number = [&](const char* section, const char* key, std::int64_t initial) {
+        return cfg.has(section, key) ? cfg.getInt(section, key, 0) : initial;
+    };
+    const auto port = number("device", "tcp_port", 45679);
+    const auto size = number("transfer", "chunk_size", chunkSize);
+    const auto parallel = number("transfer", "max_parallel", 3);
+    checkNumbers(port, size, parallel);
+    s.device.tcp_port = static_cast<std::uint16_t>(port);
+    s.transfer.block_size = static_cast<std::size_t>(size);
+    s.transfer.max_parallel = static_cast<unsigned>(parallel);
+    s.auto_accept = cfg.getBool("transfer", "auto_accept", false);
+    const auto compression = cfg.getString("transfer", "compression", "deflate");
+    if (compression != "deflate" && compression != "gzip")
+        throw std::runtime_error("压缩格式必须为 deflate 或 gzip");
+    s.transfer.gzip = compression == "gzip";
+    const auto mode = cfg.getString("transfer", "transport", "tcp");
+    if (mode != "tcp" && mode != "hruft") throw std::runtime_error("传输模式必须为 tcp 或 hruft");
+    s.transfer.transport = mode == "hruft" ? FileTransport::Hruft : FileTransport::Tcp;
+    s.transfer.encrypt = cfg.getBool("security", "require_encryption", true);
+    const auto key = cfg.getString("security", "shared_key_b64");
+    if (!key.empty()) s.transfer.key = keyFromBase64(key);
+    const auto directory = Settings::dataDirectory();
+    s.destination = fs::u8path(getText(cfg, "transfer", "destination", (directory / "received").u8string()));
+    s.history_path = fs::u8path(getText(cfg, "history", "db_path", (directory / "history.db").u8string()));
+    normalize(s, path.parent_path());
+    return s;
+}
+
+std::string serialize(const Settings& s, ConfigStore& cfg)
+{
+    setText(cfg, "device", "id", s.device.device_id);
+    setText(cfg, "device", "name", s.device.name);
+    cfg.set("device", "tcp_port", static_cast<std::int64_t>(s.device.tcp_port));
+    cfg.set("transfer", "chunk_size", static_cast<std::int64_t>(s.transfer.block_size));
+    cfg.set("transfer", "max_parallel", static_cast<std::int64_t>(s.transfer.max_parallel));
+    cfg.set("transfer", "auto_accept", s.auto_accept);
+    cfg.set("transfer", "transport", std::string(s.transfer.transport == FileTransport::Hruft ? "hruft" : "tcp"));
+    cfg.set("transfer", "compression", std::string(s.transfer.gzip ? "gzip" : "deflate"));
+    setText(cfg, "transfer", "destination", s.destination.u8string());
+    cfg.set("security", "require_encryption", s.transfer.encrypt);
+    cfg.set("security", "shared_key_b64", keyToBase64(s.transfer.key));
+    setText(cfg, "history", "db_path", s.history_path.u8string());
+    return cfg.toString();
+}
+
+void replaceConfig(const fs::path& path, const std::string& content)
+{
+    auto temporary = ioPath(path);
+    temporary += ".tmp-" + randomId();
+    try {
+        std::ofstream file(temporary, std::ios::binary);
+        if (!file) throw std::runtime_error("无法创建配置文件");
+#ifndef _WIN32
+        fs::permissions(temporary, fs::perms::owner_read | fs::perms::owner_write);
+#endif
+        file << content;
+        file.close();
+        if (!file) throw std::runtime_error("配置写入失败");
+#ifdef _WIN32
+        if (!MoveFileExW(temporary.c_str(), ioPath(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw std::runtime_error("替换配置文件失败");
+#else
+        fs::rename(temporary, path);
+#endif
+    } catch (...) {
+        // Report the real failure; a cleanup problem must not mask it, but the leftover
+        // temporary file contains the shared key and should not vanish silently either.
+        std::error_code error;
+        fs::remove(temporary, error);
+        if (error)
+            std::fprintf(stderr, "清理临时配置失败：%s（%s）\n", error.message().c_str(),
+                         temporary.u8string().c_str());
+        throw;
+    }
+}
+
+void merge(Settings& s, const Settings& before, const Settings& current, bool prepared)
+{
+    const auto field = [prepared](auto& value, const auto& base, const auto& disk, const char* name) {
+        if (disk == base || disk == value) return;
+        if (prepared || value != base)
+            throw std::runtime_error(std::string(name) + " 已被修改，请重新加载设置");
+        value = disk;
+    };
+    field(s.device.device_id, before.device.device_id, current.device.device_id, "设备 ID");
+    field(s.device.name, before.device.name, current.device.name, "设备名称");
+    field(s.device.tcp_port, before.device.tcp_port, current.device.tcp_port, "传输端口");
+    field(s.transfer.key, before.transfer.key, current.transfer.key, "共享密钥");
+    field(s.transfer.block_size, before.transfer.block_size, current.transfer.block_size, "chunk_size");
+    field(s.transfer.max_parallel, before.transfer.max_parallel, current.transfer.max_parallel, "max_parallel");
+    field(s.transfer.transport, before.transfer.transport, current.transfer.transport, "传输模式");
+    field(s.transfer.encrypt, before.transfer.encrypt, current.transfer.encrypt, "加密");
+    field(s.transfer.gzip, before.transfer.gzip, current.transfer.gzip, "压缩");
+    field(s.auto_accept, before.auto_accept, current.auto_accept, "自动接收");
+    field(s.destination, before.destination, current.destination, "接收目录");
+    field(s.history_path, before.history_path, current.history_path, "历史数据库路径");
 }
 
 } // namespace
@@ -68,117 +305,88 @@ fs::path Settings::dataDirectory()
     const auto base = environmentPath("APPDATA");
 #else
     auto base = environmentPath("XDG_DATA_HOME");
-    if (base.empty()) base = expandedPath("~/.local/share");
+    if (base.empty()) {
+        base = environmentPath("HOME");
+        if (base.empty()) base = fs::current_path();
+        base /= ".local/share";
+    }
 #endif
-    return (base.empty() ? fs::current_path() : base) / "lsx-transfer";
+    return fs::absolute((base.empty() ? fs::current_path() : base) / "lsx-transfer");
 }
 
 fs::path Settings::configPath()
 {
     const auto override = environmentPath("LSX_TRANSFER_CONFIG");
-    return override.empty() ? dataDirectory() / "settings.ini" : override;
+    return override.empty() ? dataDirectory() / "settings.ini" : configLocation(override);
 }
 
 Settings Settings::load(const fs::path& path)
 {
-    Settings settings;
-    settings.device.name = hostName();
-    settings.device.tcp_port = 45679;
-    settings.destination = dataDirectory() / "received";
-    settings.history_path = dataDirectory() / "history.db";
-    if (!fs::exists(path)) {
-        settings.device.device_id = randomId();
-        settings.save(path);
-        return settings;
-    }
-
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("配置读取失败：" + path.u8string());
-    const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto file = configLocation(path);
     ConfigStore cfg;
-    auto loaded = cfg.loadFromString(content);
-    if (loaded.isErr()) throw std::runtime_error("配置读取失败：" + loaded.error());
-    settings.device.device_id = cfg.getString("device", "id");
-    settings.device.name = cfg.getString("device", "name", settings.device.name);
-    const auto port = cfg.getInt("device", "tcp_port", 45679);
-    const auto size = cfg.getInt("transfer", "chunk_size", chunkSize);
-    const auto parallel = cfg.getInt("transfer", "max_parallel", 3);
-    if (port < 1 || port > 65535 || size < 1 || size > static_cast<std::int64_t>(chunkSize) ||
-        parallel < 1 || parallel > 32 || settings.device.name.empty() || settings.device.name.size() > 255 ||
-        settings.device.device_id.size() > 64)
-        throw std::runtime_error("设备名、端口、数据块大小或并发数无效");
-    settings.device.tcp_port = static_cast<std::uint16_t>(port);
-    settings.transfer.block_size = static_cast<std::size_t>(size);
-    settings.transfer.max_parallel = static_cast<unsigned>(parallel);
-    settings.auto_accept = cfg.getBool("transfer", "auto_accept", false);
-    const auto compression = cfg.getString("transfer", "compression", "deflate");
-    if (compression != "deflate" && compression != "gzip")
-        throw std::runtime_error("压缩格式必须为 deflate 或 gzip");
-    settings.transfer.gzip = compression == "gzip";
-    const auto mode = cfg.getString("transfer", "transport", "tcp");
-    if (mode != "tcp" && mode != "hruft") throw std::runtime_error("传输模式必须为 tcp 或 hruft");
-    settings.transfer.transport = mode == "hruft" ? FileTransport::Hruft : FileTransport::Tcp;
-    settings.transfer.encrypt = cfg.getBool("security", "require_encryption", true);
-    const auto key = cfg.getString("security", "shared_key_b64");
-    if (!key.empty()) settings.transfer.key = keyFromBase64(key);
-    settings.destination = expandedPath(cfg.getString("transfer", "destination", settings.destination.u8string()));
-    settings.history_path = expandedPath(cfg.getString("history", "db_path", settings.history_path.u8string()));
-    if (settings.destination.empty() || settings.history_path.empty())
-        throw std::runtime_error("接收目录与历史数据库路径不能为空");
-    if (settings.device.device_id.empty()) {
-        settings.device.device_id = randomId();
-        settings.save(path);
+    auto s = readCurrent(file, cfg);
+    if (s.device.device_id.empty()) {
+        ConfigLock lock(file);
+        // 首次创建和补全旧版 ID 都需要在锁内重读，另一进程可能已完成初始化。
+        ConfigStore latest;
+        s = readCurrent(file, latest);
+        if (s.device.device_id.empty()) {
+            s.device.device_id = randomId();
+            replaceConfig(file, serialize(s, latest));
+        }
     }
-    return settings;
+    s.source_ = file;
+    s.baseline_ = std::make_shared<Settings>(s);
+    return s;
+}
+
+Settings Settings::reconcile(const fs::path& path, bool commit) const
+{
+    const auto file = configLocation(path);
+    auto next = *this;
+    normalize(next, file.parent_path());
+    checkText(next.device.device_id, "设备 ID");
+    ConfigLock lock(file);
+    ConfigStore cfg;
+    const bool exists = fs::exists(ioPath(file));
+    const bool tracked = source_ == file && baseline_;
+    if (exists != tracked)
+        throw std::runtime_error("配置已被创建或删除，请先重新加载设置");
+
+    next.baseline_.reset();
+    next.source_ = file;
+    next.prepared_ = !commit;
+    if (exists) {
+        const auto current = readCurrent(file, cfg);
+        if (current.device.device_id.empty()) throw std::runtime_error("设备 ID 缺失，请重新加载设置");
+        merge(next, *baseline_, current, prepared_);
+        if (!commit) next.baseline_ = std::make_shared<Settings>(current);
+    }
+    if (next.device.tcp_port == Discovery::kDiscoveryPort &&
+        (!tracked || baseline_->device.tcp_port != Discovery::kDiscoveryPort))
+        throw std::runtime_error("45678 留给设备发现，请选择其他传输端口");
+
+    const auto content = serialize(next, cfg);
+    if (commit) {
+        next.baseline_ = std::make_shared<Settings>(next);
+        replaceConfig(file, content);
+    }
+    return next;
+}
+
+Settings Settings::prepare(const fs::path& path) const
+{
+    return reconcile(path, false);
+}
+
+void Settings::save(const fs::path& path)
+{
+    *this = reconcile(path, true);
 }
 
 void Settings::save(const fs::path& path) const
 {
-    if (device.name.empty() || device.name.size() > 255 || !device.tcp_port ||
-        device.device_id.empty() || device.device_id.size() > 64 ||
-        destination.empty() || history_path.empty() ||
-        (!transfer.key.empty() && transfer.key.size() != 32))
-        throw std::runtime_error("设置值无效");
-
-    ConfigStore cfg;
-    cfg.set("device", "id", escapeConfigValue(device.device_id));
-    cfg.set("device", "name", escapeConfigValue(device.name));
-    cfg.set("device", "tcp_port", static_cast<std::int64_t>(device.tcp_port));
-    cfg.set("transfer", "chunk_size", static_cast<std::int64_t>(transfer.block_size));
-    cfg.set("transfer", "max_parallel", static_cast<std::int64_t>(transfer.max_parallel));
-    cfg.set("transfer", "auto_accept", auto_accept);
-    cfg.set("transfer", "transport", std::string(transfer.transport == FileTransport::Hruft ? "hruft" : "tcp"));
-    cfg.set("transfer", "compression", std::string(transfer.gzip ? "gzip" : "deflate"));
-    cfg.set("transfer", "destination", escapeConfigValue(destination.u8string()));
-    cfg.set("security", "require_encryption", transfer.encrypt);
-    cfg.set("security", "shared_key_b64", keyToBase64(transfer.key));
-    cfg.set("history", "db_path", escapeConfigValue(history_path.u8string()));
-
-    if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
-    auto temporary = path;
-    temporary += ".tmp-" + randomId();
-    try {
-        // 通过 filesystem 路径打开，确保 Windows 的中文路径走宽字符接口。
-        std::ofstream file(temporary, std::ios::binary);
-        if (!file) throw std::runtime_error("无法创建配置文件");
-#ifndef _WIN32
-        fs::permissions(temporary, fs::perms::owner_read | fs::perms::owner_write);
-#endif
-        file << cfg.toString();
-        file.close();
-        if (!file) throw std::runtime_error("配置写入失败");
-#ifdef _WIN32
-        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw std::runtime_error("替换配置文件失败");
-#else
-        fs::rename(temporary, path);
-#endif
-    } catch (...) {
-        std::error_code error;
-        fs::remove(temporary, error);
-        if (error) throw std::runtime_error("清理临时配置失败：" + error.message());
-        throw;
-    }
+    reconcile(path, true);
 }
 
 } // namespace lsx::transfer

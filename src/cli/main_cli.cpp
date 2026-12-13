@@ -1,3 +1,4 @@
+#include "DiscoveryRole.h"
 #include "core/Crypto.h"
 #include "core/Discovery.h"
 #include "core/History.h"
@@ -6,13 +7,19 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <iostream>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 using namespace lsx::transfer;
 namespace fs = std::filesystem;
@@ -21,13 +28,31 @@ namespace {
 volatile std::sig_atomic_t interrupted = 0;
 void interrupt(int) { interrupted = 1; }
 
-void waitForSignal()
+void flushOutput(const char* message = "标准输出写入失败")
 {
-    while (!interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::cout.flush();
+    if (!std::cout) throw std::runtime_error(message);
+}
+
+void writeClipboard(const std::string& text, bool framed)
+{
+    if (framed) {
+        const auto size = static_cast<std::uint32_t>(text.size());
+        const unsigned char prefix[] = {
+            static_cast<unsigned char>(size >> 24), static_cast<unsigned char>(size >> 16),
+            static_cast<unsigned char>(size >> 8), static_cast<unsigned char>(size)};
+        std::cout.write(reinterpret_cast<const char*>(prefix), sizeof(prefix));
+    }
+    std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!framed) std::cout.put('\n');
+    // The receiver sends Complete only after this callback returns successfully.
+    flushOutput("剪贴板文本写入标准输出失败");
 }
 
 std::uint16_t parsePort(const std::string& text)
 {
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos || text.size() > 5)
+        throw std::runtime_error("端口必须在 1–65535 之间");
     std::size_t end = 0;
     const auto value = std::stoul(text, &end);
     if (end != text.size() || value == 0 || value > 65535)
@@ -59,9 +84,62 @@ void selftest()
     std::cout << "Self-test OK\n";
 }
 
+struct Arguments {
+    bool accept = false, framed = false, no_discovery = false, loopback_only = false;
+    fs::path destination;
+    std::vector<fs::path> files;
+    std::uint16_t port = 45679;
+};
+
+// Reject bad invocations before loading (and possibly creating) settings/history.
+Arguments validate(const std::string& command, const std::vector<std::string>& args)
+{
+    Arguments result;
+    if (command == "--listen") {
+        bool options = true;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            const auto& value = args[i];
+            if (options && value == "--") options = false;
+            else if (options && value == "--accept" && !result.accept) result.accept = true;
+            else if (options && value == "--framed" && !result.framed) result.framed = true;
+            else if (options && value == "--no-discovery" && !result.no_discovery) result.no_discovery = true;
+            else if (options && value == "--loopback-only" && !result.loopback_only) result.loopback_only = true;
+            else if (value.empty() || (options && value.front() == '-') || !result.destination.empty())
+                throw std::runtime_error("--listen [--accept] [--framed] [--no-discovery] [--loopback-only] [--] [DESTINATION]");
+            else result.destination = fs::u8path(value);
+        }
+    } else if (command == "--send" || command == "--clipboard") {
+        if (args.size() < 3 || (command == "--clipboard" && args.size() != 3) ||
+            !Discovery::isPeerAddress(args[1]))
+            throw std::runtime_error("请指定有效的对端 IPv4 地址和端口");
+        result.port = parsePort(args[2]);
+        if (command == "--send") {
+            const bool literal = args.size() > 3 && args[3] == "--";
+            for (std::size_t i = literal ? 4 : 3; i < args.size(); ++i) {
+                if (args[i].empty() || (!literal && args[i].front() == '-'))
+                    throw std::runtime_error("以 - 开头的文件名请放在 -- 之后");
+                result.files.push_back(fs::u8path(args[i]));
+            }
+            if (result.files.empty() || result.files.size() > maxFiles)
+                throw std::runtime_error("--send IP PORT [--] FILE...");
+        }
+    } else if (command == "--discover") {
+        if (args.size() > 3 || (args.size() > 1 &&
+            (args[1].empty() || args[1].front() == '-' || args[1].size() > 255)))
+            throw std::runtime_error("--discover [NAME] [PORT]");
+        if (args.size() > 2) result.port = parsePort(args[2]);
+    } else if (command == "--version" || command == "--help" || command == "-h" ||
+               command == "--selftest" || command == "--generate-key" ||
+               command == "--set-key" || command == "--history") {
+        if (args.size() > 1) throw std::runtime_error(command + " 不接受参数，使用 --help 查看用法");
+    } else throw std::runtime_error("未知命令，使用 --help 查看用法");
+    return result;
+}
+
 int run(const std::vector<std::string>& args)
 {
     const std::string command = args.empty() ? "--help" : args[0];
+    const auto options = validate(command, args);
     if (command == "--version") {
         std::cout << "lsx-transfer " << LSX_TRANSFER_VERSION << '\n';
         return 0;
@@ -74,49 +152,62 @@ int run(const std::vector<std::string>& args)
         std::cout <<
             "lsx-transfer-cli --version | --selftest | --discover [NAME] [PORT]\n"
             "                 --generate-key | --set-key (stdin) | --history\n"
-            "                 --listen [--accept] [DESTINATION]\n"
-            "                 --send IP PORT FILE... | --clipboard IP PORT (UTF-8 stdin)\n";
+            "                 --listen [--accept] [--framed] [--no-discovery] [--loopback-only] [--] [DESTINATION]\n"
+            "                 stdout: UTF-8 + LF; --framed: 4-byte big-endian length + UTF-8\n"
+            "                 --send IP PORT [--] FILE... | --clipboard IP PORT (UTF-8 stdin)\n";
         return 0;
     }
 
     if (command == "--discover") {
-        if (args.size() > 3) throw std::runtime_error("--discover [NAME] [PORT]");
         std::signal(SIGINT, interrupt);
         std::signal(SIGTERM, interrupt);
-        DeviceInfo self{randomId(), args.size() > 1 ? args[1] : hostName(), "",
-                        static_cast<std::uint16_t>(args.size() > 2 ? parsePort(args[2]) : 45679), 0};
+        DeviceInfo self{"probe-" + randomId(), args.size() > 1 ? args[1] : hostName(), "",
+                        options.port, 0};
         std::set<std::string> seen;
+        std::atomic<bool> outputFailed{false};
         Discovery discovery;
         discovery.start(self, [&](const DeviceInfo& peer) {
-            if (seen.insert(peer.device_id).second)
-                std::cout << peer.name << " " << peer.ip << ":" << peer.tcp_port << std::endl;
+            if (seen.insert(peer.device_id).second) {
+                std::cout << peer.name << " " << peer.ip << ":" << peer.tcp_port
+                          << (isDiscoveryProbe(peer.device_id) ? " [仅发现]" : " [接收状态未验证]")
+                          << std::endl;
+                if (!std::cout) outputFailed = true;
+            }
         });
-        waitForSignal();
+        while (!interrupted && discovery.running() && !outputFailed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (outputFailed) throw std::runtime_error("设备列表写入标准输出失败");
+        if (!interrupted) throw std::runtime_error("设备发现停止：" + discovery.status().error);
         return 0;
     }
 
     const auto path = Settings::configPath();
     auto settings = Settings::load(path);
     if (command == "--generate-key" || command == "--set-key") {
-        if (args.size() != 1) throw std::runtime_error("请通过标准输入提供共享密钥");
         if (command == "--generate-key") {
             settings.transfer.key = randomBytes(32);
         } else {
             std::string key;
-            std::getline(std::cin, key);
+            if (!std::getline(std::cin, key)) throw std::runtime_error("读取共享密钥失败");
             if (!key.empty() && key.back() == '\r') key.pop_back();
             settings.transfer.key = keyFromBase64(key);
         }
         settings.save(path);
-        if (command == "--generate-key") std::cout << keyToBase64(settings.transfer.key) << '\n';
+        if (command == "--generate-key") {
+            std::cout << keyToBase64(settings.transfer.key) << '\n';
+            flushOutput("共享密钥已保存，但标准输出写入失败。请在同一配置的图形界面设置中显示或复制密钥。");
+        }
         return 0;
     }
 
-    if (command != "--listen" && command != "--history" && command != "--send" &&
-        command != "--clipboard") throw std::runtime_error("未知命令，使用 --help 查看用法");
+    if (command == "--send" && settings.transfer.transport == FileTransport::Hruft) {
+        if (!hruftAvailable())
+            throw std::runtime_error("当前构建未包含 HRUFT，请在设置中选择 TCP 或将 transport 改为 tcp");
+        if (options.port == Discovery::kDiscoveryPort)
+            throw std::runtime_error("UDP 45678 用于设备发现，请改用 TCP 或指定其他传输端口");
+    }
     History history(settings.history_path);
     if (command == "--history") {
-        if (args.size() != 1) throw std::runtime_error("--history 不接受参数");
         for (const auto& record : history.list()) {
             std::cout << record.started_at << '\t' << record.direction << '\t' << record.status << '\t'
                       << record.peer_name << '\t' << record.peer_ip << '\t' << record.file_count << '\t'
@@ -128,6 +219,7 @@ int run(const std::vector<std::string>& args)
     if (settings.transfer.key.empty())
         throw std::runtime_error("请先用 --generate-key 或 --set-key 配置共享密钥");
     std::mutex output;
+    std::atomic<bool> outputFailed{false};
     TransferCallbacks callbacks;
     callbacks.progress = [&](const TransferRecord& record, std::uint64_t progress) {
         std::lock_guard<std::mutex> lock(output);
@@ -142,19 +234,25 @@ int run(const std::vector<std::string>& args)
     };
     callbacks.clipboard = [&](const DeviceInfo&, const std::string& text) {
         std::lock_guard<std::mutex> lock(output);
-        std::cout << text << std::endl;
+        try {
+            writeClipboard(text, options.framed);
+        } catch (...) {
+            outputFailed = true;
+            throw; // TransferManager catches this and rejects the pending clipboard.
+        }
     };
     callbacks.accept = [&](const ReceiveRequest&) { return settings.auto_accept; };
 
     if (command == "--listen") {
-        bool hasDestination = false;
-        for (std::size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--accept") settings.auto_accept = true;
-            else if (!hasDestination) {
-                settings.destination = fs::u8path(args[i]);
-                hasDestination = true;
-            } else throw std::runtime_error("--listen [--accept] [DESTINATION]");
-        }
+        if (options.accept) settings.auto_accept = true;
+        if (options.loopback_only) settings.transfer.loopback_only = true;
+        if (!options.destination.empty()) settings.destination = options.destination;
+#ifdef _WIN32
+        if (_setmode(_fileno(stdout), _O_BINARY) == -1)
+            throw std::runtime_error("无法设置标准输出为二进制模式");
+#endif
+        if (settings.device.tcp_port == Discovery::kDiscoveryPort)
+            std::cerr << "端口 45678 已用于设备发现，本机仅接收 TCP，请在设置中更改传输端口。\n";
         if (!settings.auto_accept)
             std::cerr << "自动接收已关闭。CLI 接收请显式指定 --accept 或设置 auto_accept。\n";
         std::signal(SIGINT, interrupt);
@@ -162,25 +260,49 @@ int run(const std::vector<std::string>& args)
         TransferManager receiver(settings.device, settings.transfer, callbacks);
         receiver.listen(settings.destination);
         Discovery discovery;
-        discovery.start(settings.device, [](const DeviceInfo&) {});
-        std::cout << "Listening " << receiver.port() << (receiver.weakListening() ? " TCP/UDT" : " TCP")
-                  << std::endl;
-        waitForSignal();
+        bool discovering = false;
+        if (!options.no_discovery && !settings.transfer.loopback_only) {
+            try {
+                discovery.start(settings.device, [](const DeviceInfo&) {});
+                discovering = true;
+            } catch (const std::exception& error) {
+                std::cerr << "设备发现不可用，仍可 IP 直连：" << error.what() << '\n';
+            }
+        }
+        auto weak = receiver.weakListening();
+        std::cerr << "Listening " << receiver.port() << (weak ? " TCP/UDT" : " TCP") << std::endl;
+        while (!interrupted && receiver.listening() && !outputFailed) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (discovering && !discovery.running()) {
+                discovering = false;
+                std::cerr << "设备发现停止，仍可 IP 直连：" << discovery.status().error << '\n';
+            }
+            if (const bool current = receiver.weakListening(); current != weak) {
+                weak = current;
+                std::cerr << (weak ? "UDT 已就绪\n" : "UDT 不可用\n");
+            }
+        }
+        if (!interrupted && !outputFailed)
+            throw std::runtime_error("TCP 监听停止：" + receiver.listenerError());
+        discovery.stop();
+        receiver.stop();
+        if (outputFailed) throw std::runtime_error("剪贴板标准输出失败，监听已停止");
         return 0;
     }
 
-    if ((command == "--send" && args.size() < 4) || (command == "--clipboard" && args.size() != 3))
-        throw std::runtime_error("请指定对端 IPv4 和端口，发送文件时还需指定文件路径");
-    DeviceInfo peer{"", args[1], args[1], parsePort(args[2]), 0};
+    DeviceInfo peer{"", args[1], args[1], options.port, 0};
     TransferManager sender(settings.device, settings.transfer, callbacks);
-    if (command == "--send") {
-        std::vector<fs::path> files;
-        for (std::size_t i = 3; i < args.size(); ++i) files.push_back(fs::u8path(args[i]));
-        return sender.sendFiles(peer, files).status == "ok" ? 0 : 1;
-    }
+    if (command == "--send")
+        return sender.sendFiles(peer, options.files).status == "ok" ? 0 : 1;
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1)
+        throw std::runtime_error("无法设置标准输入为二进制模式");
+#endif
     std::string text;
     text.resize(chunkSize + 1);
     std::cin.read(text.data(), text.size());
+    if (std::cin.bad() || (std::cin.fail() && !std::cin.eof()))
+        throw std::runtime_error("读取剪贴板文本失败");
     text.resize(static_cast<std::size_t>(std::cin.gcount()));
     return sender.sendClipboard(peer, text).status == "ok" ? 0 : 1;
 }
@@ -196,7 +318,10 @@ int main(int argc, char** argv)
     try {
 #ifdef _WIN32
         SetConsoleOutputCP(CP_UTF8);
+#elif defined(SIGPIPE)
+        std::signal(SIGPIPE, SIG_IGN); // Report broken stdout before acknowledging a transfer.
 #endif
+        std::cerr.tie(nullptr); // Background diagnostics must not flush a concurrent clipboard write.
         std::vector<std::string> args;
         for (int i = 1; i < argc; ++i) {
 #ifdef _WIN32
@@ -205,7 +330,9 @@ int main(int argc, char** argv)
             args.emplace_back(argv[i]);
 #endif
         }
-        return run(args);
+        const int result = run(args);
+        flushOutput();
+        return result;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

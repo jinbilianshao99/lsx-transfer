@@ -6,6 +6,7 @@
 #include "gui/SystemClipboard.h"
 #include "core/Crypto.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -22,6 +23,7 @@
 #include <QMimeData>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QStatusBar>
 #include <QStyle>
 #include <QSystemTrayIcon>
@@ -30,12 +32,15 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <utility>
 
 using namespace lsx::transfer;
 namespace fs = std::filesystem;
 
-MainWindow::MainWindow(QWidget* parent)
-    : QMainWindow(parent), configPath_(Settings::configPath()), settings_(Settings::load(configPath_))
+MainWindow::MainWindow(QWidget* parent, DesktopServices desktop)
+    : QMainWindow(parent), desktop_(std::move(desktop)),
+      configPath_(desktop_.configPath.empty() ? Settings::configPath() : desktop_.configPath),
+      settings_(Settings::load(configPath_))
 {
     setWindowTitle(tr("lsx-transfer · 局域网互传"));
     setWindowIcon(style()->standardIcon(QStyle::SP_DriveNetIcon));
@@ -95,10 +100,7 @@ MainWindow::MainWindow(QWidget* parent)
     deviceHeader->addStretch();
     auto* refresh = new QPushButton(tr("刷新"), devicePane);
     refresh->setObjectName("quietButton");
-    connect(refresh, &QPushButton::clicked, this, [this] {
-        discovery_.announceNow();
-        statusBar()->showMessage(tr("正在刷新局域网设备…"), 2600);
-    });
+    connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshServices);
     deviceHeader->addWidget(refresh);
     devicesLayout->addLayout(deviceHeader);
 
@@ -194,7 +196,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(devices_, &QListWidget::itemSelectionChanged, this, &MainWindow::updateActions);
     connect(devices_, &QListWidget::itemDoubleClicked, this, [this] { chooseFiles(); });
     connect(tabs, &QTabWidget::currentChanged, this, [this](int index) {
-        if (index == 1) updateHistory();
+        if (index == 1) historyDirty_ = true;
     });
 
     if (QSystemTrayIcon::isSystemTrayAvailable()) {
@@ -209,6 +211,10 @@ MainWindow::MainWindow(QWidget* parent)
         });
         tray_->show();
     }
+
+    auto* activityTimer = new QTimer(this);
+    connect(activityTimer, &QTimer::timeout, this, &MainWindow::refreshActivity);
+    activityTimer->start(100);
 
     auto* timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, [this] {
@@ -235,37 +241,60 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::~MainWindow() { stopServices(); }
 
-void MainWindow::startServices()
+void MainWindow::startServices(bool persist)
 {
-    stopping_ = false;
-    serviceToken_ = std::make_shared<std::atomic<bool>>(true);
+    // A staged listener must never approve an offer or advertise before save succeeds.
+    stopping_ = true;
+    serviceToken_ = std::make_shared<std::atomic<bool>>(false);
     const auto token = serviceToken_;
-    history_ = std::make_shared<History>(settings_.history_path);
-    updateHistory();
+    const auto committed = std::make_shared<std::atomic<bool>>(false);
+    history_ = History::lazy(settings_.history_path);
+    historyDirty_ = true;
     if (!settings_.transfer.key.empty()) {
         TransferCallbacks callbacks;
-        callbacks.accept = [this, automatic = settings_.auto_accept](const ReceiveRequest& request) {
-            return !stopping_ && (automatic || acceptRequest(request));
+        callbacks.accept = [this, token, automatic = settings_.auto_accept](const ReceiveRequest& request) {
+            {
+                std::lock_guard<std::mutex> guard(acceptGate_);
+                if (!*token || stopping_) return false;
+            }
+            return automatic || acceptRequest(request);
         };
         callbacks.progress = [this, token](const TransferRecord& record, std::uint64_t bytes) {
-            QMetaObject::invokeMethod(this, [this, token, record, bytes] {
-                if (*token) transfers_->updateTransfer(record, bytes);
-            }, Qt::QueuedConnection);
+            if (!*token) return;
+            std::lock_guard<std::mutex> guard(progressMutex_);
+            // One pending sample per transfer; GUI drains at most ten times per second.
+            auto it = pendingProgress_.find(record.id);
+            if (it == pendingProgress_.end()) pendingProgress_.emplace(record.id, Progress{record, bytes});
+            else it->second.bytes = bytes;
         };
-        callbacks.finished = [this, token, history = history_](const TransferRecord& record) {
+        callbacks.finished = [this, token, committed, history = history_](const TransferRecord& record) {
+            if (!*committed) return;
+            std::optional<std::uint64_t> last;
+            {
+                std::lock_guard<std::mutex> guard(progressMutex_);
+                auto pending = pendingProgress_.find(record.id);
+                if (pending != pendingProgress_.end()) {
+                    last = pending->second.bytes;
+                    pendingProgress_.erase(pending);
+                }
+            }
             QString dbError;
             try {
                 history->add(record);
             } catch (const std::exception& error) {
                 dbError = QString::fromUtf8(error.what());
             }
-            QMetaObject::invokeMethod(this, [this, token, record, dbError] {
+            QMetaObject::invokeMethod(this, [this, token, record, dbError, last] {
                 if (!*token) return;
+                if (last) transfers_->updateTransfer(record, *last);
                 transfers_->complete(record);
-                updateHistory();
+                historyDirty_ = true;
                 if (!dbError.isEmpty()) alert(tr("历史记录写入失败 · %1").arg(dbError));
-                else if (!record.error.empty() && record.status != "ok")
-                    alert(QString::fromStdString(record.error));
+                else if (record.status == "committed_unconfirmed")
+                    alert(tr("已接收，回执未送达。请告知对端，避免重复发送。"));
+                else if (record.status == "unconfirmed")
+                    alert(tr("对端结果未确认，请核实接收情况后再重试。"));
+                else if (record.status != "ok") alert(tr("传输未完成 · %1").arg(QString::fromStdString(record.error)));
                 else alert(tr("传输完成 · %1").arg(QString::fromStdString(record.peer_name)));
             }, Qt::QueuedConnection);
         };
@@ -273,7 +302,11 @@ void MainWindow::startServices()
             auto applied = std::make_shared<std::promise<bool>>();
             auto ready = applied->get_future();
             QMetaObject::invokeMethod(this, [this, token, text, applied] {
-                applied->set_value(*token && writeSystemClipboard(*this, QString::fromStdString(text)));
+                try {
+                    applied->set_value(*token && desktop_.writeClipboard(*this, QString::fromStdString(text)));
+                } catch (...) {
+                    applied->set_exception(std::current_exception());
+                }
             }, Qt::QueuedConnection);
             while (*token) {
                 if (ready.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready) {
@@ -283,12 +316,25 @@ void MainWindow::startServices()
             }
             throw std::runtime_error("无法写入系统剪贴板，请检查是否被其他应用占用");
         };
-        auto manager = std::make_unique<TransferManager>(settings_.device, settings_.transfer, callbacks);
-        manager->listen(settings_.destination);
+        auto options = settings_.transfer;
+        if (desktop_.loopbackOnly) options.loopback_only = true;
+        auto manager = std::make_unique<TransferManager>(settings_.device, options, callbacks);
+        manager->listen(settings_.destination, true);
         manager_ = std::move(manager);
     }
+    if (persist) settings_.save(configPath_);
+    *committed = true;
+    stopping_ = false;
+    *token = true;
+    startDiscovery();
+    updateActions();
+}
+
+void MainWindow::startDiscovery()
+{
+    if (!desktop_.discover || desktop_.loopbackOnly || !manager_ || !manager_->listening()) return;
     try {
-        discovery_.start(settings_.device, [this, token](const DeviceInfo& device) {
+        discovery_.start(settings_.device, [this, token = serviceToken_](const DeviceInfo& device) {
             QMetaObject::invokeMethod(this, [this, token, device] {
                 if (!*token) return;
                 devices_->found(device);
@@ -296,9 +342,39 @@ void MainWindow::startServices()
             }, Qt::QueuedConnection);
         });
     } catch (const std::exception& error) {
+        alert(tr("发现不可用，仍可 IP 直连 · %1").arg(QString::fromUtf8(error.what())));
+    }
+}
+
+void MainWindow::refreshServices()
+{
+    try {
+        if (settings_.transfer.key.empty()) {
+            alert(tr("请先在设置中配置共享密钥，配置后才会公告本机。"));
+        } else if (!manager_ || !manager_->listening()) {
+            requireIdle();
+            stopServices();
+            startServices();
+        } else if (!discovery_.running()) {
+            startDiscovery();
+        } else {
+            discovery_.announceNow();
+            statusBar()->showMessage(tr("正在刷新局域网设备…"), 2600);
+        }
+    } catch (const std::exception& error) {
         alert(QString::fromUtf8(error.what()));
     }
     updateActions();
+}
+
+void MainWindow::requireIdle()
+{
+    // Close admission while checking active workers. A newly accepted socket
+    // cannot authorize a transfer between this check and stopServices().
+    std::lock_guard<std::mutex> guard(acceptGate_);
+    if (!outgoing_.empty() || (manager_ && manager_->receiving()))
+        throw std::runtime_error("请等待当前传输结束后再修改设置或重启服务");
+    stopping_ = true;
 }
 
 void MainWindow::stopServices()
@@ -311,6 +387,10 @@ void MainWindow::stopServices()
     for (auto& work : outgoing_) work.thread.join();
     outgoing_.clear();
     manager_.reset();
+    pendingProgress_.clear(); // All producers have joined.
+    transfers_->discardIncomplete();
+    emptyQueue_->setVisible(transfers_->rowCount() == 0);
+    transfers_->setVisible(transfers_->rowCount() > 0);
     devices_->clearDevices();
 }
 
@@ -324,6 +404,8 @@ void MainWindow::editSettings()
     port->setRange(1, 65535);
     port->setValue(settings_.device.tcp_port);
     auto* destination = new QLineEdit(QString::fromStdString(settings_.destination.u8string()), &dialog);
+    destination->setObjectName("receiveDestination");
+    name->setObjectName("deviceName");
     auto* browse = new QPushButton(tr("选择目录"), &dialog);
     auto* destinationRow = new QHBoxLayout;
     destinationRow->addWidget(destination);
@@ -354,7 +436,7 @@ void MainWindow::editSettings()
         }
     });
     connect(copy, &QPushButton::clicked, &dialog, [this, key, &dialog] {
-        if (!writeSystemClipboard(dialog, key->text())) alert(tr("无法复制共享密钥"));
+        if (!desktop_.writeClipboard(dialog, key->text())) alert(tr("无法复制共享密钥"));
     });
     auto* automatic = new QCheckBox(tr("自动接收共享密钥已验证的设备"), &dialog);
     automatic->setChecked(settings_.auto_accept);
@@ -374,12 +456,18 @@ void MainWindow::editSettings()
     form->addRow(tr("压缩格式"), compression);
     auto* mode = new QComboBox(&dialog);
     mode->addItems({tr("TCP · 通用"), tr("HRUFT · 弱网（UDT4）")});
-    mode->setCurrentIndex(settings_.transfer.transport == FileTransport::Hruft ? 1 : 0);
-    mode->setEnabled(hruftAvailable());
+    mode->setObjectName("fileTransport");
+    const bool requestedWeak = settings_.transfer.transport == FileTransport::Hruft;
+    mode->setCurrentIndex(requestedWeak && hruftAvailable() ? 1 : 0);
+    if (!hruftAvailable()) {
+        if (auto* items = qobject_cast<QStandardItemModel*>(mode->model()))
+            items->item(1)->setEnabled(false);
+    }
     form->addRow(tr("文件传输模式"), mode);
     auto* modeHint = new QLabel(hruftAvailable()
         ? tr("HRUFT 需要对端支持对应 UDP 端口。剪贴板使用 TCP。")
-        : tr("当前构建未包含 HRUFT 弱网模式。"), &dialog);
+        : requestedWeak ? tr("原配置为 HRUFT，当前构建不支持。保存将改为 TCP，取消则保留原配置。")
+                        : tr("当前构建未包含 HRUFT 弱网模式。"), &dialog);
     modeHint->setObjectName("hostCaption");
     form->addRow(modeHint);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
@@ -387,8 +475,6 @@ void MainWindow::editSettings()
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         try {
-            if (!outgoing_.empty() || (manager_ && manager_->receiving()))
-                throw std::runtime_error("请等待当前传输结束后再修改设置");
             Settings next = settings_;
             next.device.name = name->text().trimmed().toStdString();
             next.device.tcp_port = static_cast<std::uint16_t>(port->value());
@@ -399,22 +485,25 @@ void MainWindow::editSettings()
             next.transfer.encrypt = encrypt->isChecked();
             next.transfer.gzip = compression->currentIndex() == 1;
             next.transfer.transport = mode->currentIndex() == 1 ? FileTransport::Hruft : FileTransport::Tcp;
+            // prepare() already rejects moving the transfer port onto the discovery port.
+            next = next.prepare(configPath_);
             const auto previous = settings_;
+            requireIdle();
             stopServices();
             settings_ = std::move(next);
             try {
-                startServices();
-                settings_.save(configPath_);
-            } catch (...) {
+                startServices(true);
+            } catch (const std::exception& saveError) {
+                const auto message = std::string(saveError.what());
                 stopServices();
                 settings_ = previous;
                 try {
                     startServices();
                 } catch (const std::exception& rollbackError) {
-                    alert(QString::fromUtf8(rollbackError.what()));
                     updateActions();
+                    throw std::runtime_error(message + "；旧服务也未能恢复：" + rollbackError.what());
                 }
-                throw;
+                throw std::runtime_error(message + "；已恢复原服务配置");
             }
             dialog.accept();
         } catch (const std::exception& error) {
@@ -427,42 +516,55 @@ void MainWindow::editSettings()
 
 void MainWindow::chooseFiles()
 {
-    if (!devices_->selectedDevice() || !manager_) return;
-    sendFiles(QFileDialog::getOpenFileNames(this, tr("选择要发送的文件")));
+    const auto target = devices_->selectedDevice();
+    if (!target || !filesAction_->isEnabled()) return;
+    const auto paths = desktop_.chooseFiles ? desktop_.chooseFiles(this) :
+        QFileDialog::getOpenFileNames(this, tr("选择要发送的文件"));
+    if (!paths.isEmpty()) sendFiles(paths, *target);
 }
 
-void MainWindow::sendFiles(const QStringList& paths)
+bool MainWindow::sendFiles(const QStringList& paths, const DeviceInfo& target)
 {
-    const auto device = devices_->selectedDevice();
-    if (!device || paths.isEmpty()) return;
-    std::vector<fs::path> files;
-    for (const auto& file : paths) files.push_back(fs::u8path(file.toStdString()));
-    enqueue([this, device = *device, files = std::move(files)](const TransferManager& manager) {
-        manager.sendFiles(device, files, &stopping_);
-    });
+    const auto current = devices_->selectedDevice();
+    if (!current || current->device_id != target.device_id || current->ip != target.ip ||
+        current->tcp_port != target.tcp_port) {
+        alert(tr("接收设备或地址已变化，未发送。请重新选择设备和文件。"));
+        return false;
+    }
+    if (paths.isEmpty() || !filesAction_->isEnabled()) return false;
+    try {
+        std::vector<fs::path> files;
+        for (const auto& file : paths) files.push_back(fs::u8path(file.toStdString()));
+        return enqueue([this, target, files = std::move(files)](const TransferManager& manager) {
+            manager.sendFiles(target, files, &stopping_);
+        });
+    } catch (const std::exception& error) {
+        alert(QString::fromUtf8(error.what()));
+        return false;
+    }
 }
 
 void MainWindow::sendClipboard()
 {
     const auto device = devices_->selectedDevice();
     if (!device) return;
-    const auto clipboard = readSystemClipboard(*this);
+    const auto clipboard = desktop_.readClipboard(*this);
     if (!clipboard) {
         alert(tr("剪贴板没有可发送的文本，或正在被其他应用占用"));
         return;
     }
     const auto text = clipboard->toStdString();
-    enqueue([this, device = *device, text](const TransferManager& manager) {
-        manager.sendClipboard(device, text, &stopping_);
-    });
+    if (!enqueue([this, device = *device, text](const TransferManager& manager) {
+            manager.sendClipboard(device, text, &stopping_);
+        }))
+        alert(tr("已有传输在进行，或接收服务未就绪，剪贴板未发送。"));
 }
 
-void MainWindow::enqueue(std::function<void(const TransferManager&)> work)
+bool MainWindow::enqueue(std::function<void(const TransferManager&)> work)
 {
-    if (!manager_ || outgoing_.size() >= settings_.transfer.max_parallel) return;
-    statusBar()->showMessage(tr("正在准备传输…"), 3000);
-    auto done = std::make_shared<std::atomic<bool>>(false);
+    if (stopping_ || !manager_ || outgoing_.size() >= settings_.transfer.max_parallel) return false;
     try {
+        auto done = std::make_shared<std::atomic<bool>>(false);
         outgoing_.reserve(settings_.transfer.max_parallel);
         outgoing_.push_back({done, std::thread([this, done, work = std::move(work)] {
             try {
@@ -475,15 +577,23 @@ void MainWindow::enqueue(std::function<void(const TransferManager&)> work)
         })});
     } catch (const std::exception& error) {
         alert(QString::fromUtf8(error.what()));
+        return false;
     }
+    statusBar()->showMessage(tr("正在准备传输…"), 3000);
     updateActions();
+    return true;
 }
 
 void MainWindow::updateActions()
 {
     const auto selected = devices_->selectedDevice();
-    const bool canSend = manager_ && selected && outgoing_.size() < settings_.transfer.max_parallel;
-    filesAction_->setEnabled(canSend);
+    const bool canSend = !stopping_ && manager_ && selected &&
+                         outgoing_.size() < settings_.transfer.max_parallel;
+    const bool weak = settings_.transfer.transport == FileTransport::Hruft;
+    // Two different causes: the build lacks HRUFT, or the selected peer sits on the discovery port.
+    const bool peerPortBlocked = weak && selected && selected->tcp_port == Discovery::kDiscoveryPort;
+    const bool modeAvailable = !weak || (hruftAvailable() && !peerPortBlocked);
+    filesAction_->setEnabled(canSend && modeAvailable);
     clipboardAction_->setEnabled(canSend);
     devices_->setVisible(devices_->count() > 0);
     emptyDevices_->setVisible(devices_->count() == 0);
@@ -491,19 +601,30 @@ void MainWindow::updateActions()
     hostCaption_->setText(tr("本机 · %1").arg(QString::fromStdString(settings_.device.name)));
     peerTitle_->setText(selected ? QString::fromStdString(selected->name) : tr("选择接收设备"));
     peerAddress_->setText(selected ?
-        tr("%1:%2 · 可拖入文件发送").arg(QString::fromStdString(selected->ip)).arg(selected->tcp_port) :
+        tr("%1:%2 · 接收状态未验证").arg(QString::fromStdString(selected->ip)).arg(selected->tcp_port)
+            + (modeAvailable ? tr(" · 可拖入文件发送") : QString()) :
         tr("从左侧选一台设备，或通过 IP 地址直接添加。"));
-    const bool weak = settings_.transfer.transport == FileTransport::Hruft;
-    modeLabel_->setText(weak ? tr("HRUFT 弱网") : tr("TCP 通用"));
+    modeLabel_->setText(peerPortBlocked ? tr("对端使用 45678，HRUFT 无法连接；请改用 TCP") :
+                        !modeAvailable ? tr("HRUFT 不可用，请在设置中改用 TCP") :
+                        weak ? tr("HRUFT 弱网") : tr("TCP 通用"));
+    QString status;
     if (settings_.transfer.key.empty()) {
-        connectionStatus_->setText(tr("请在设置中配置共享密钥"));
-    } else if (manager_) {
-        connectionStatus_->setText(manager_->weakListening() ?
-            tr("监听 TCP / UDP %1").arg(manager_->port()) :
-            tr("监听 TCP %1").arg(manager_->port()));
+        status = tr("请在设置中配置共享密钥");
+    } else if (manager_ && manager_->listening()) {
+        status = manager_->weakListening() ? tr("监听 TCP / UDP %1").arg(manager_->port()) :
+                                            tr("监听 TCP %1").arg(manager_->port());
+        if (manager_->port() == Discovery::kDiscoveryPort)
+            status += tr(" · 该端口仅可接收 TCP");
+        const auto discovery = discovery_.status();
+        if (!discovery.running) status += tr(" · 仅 IP 直连");
+        else if (!discovery.error.empty()) status += tr(" · 发现受限");
+        connectionStatus_->setToolTip(QString::fromStdString(discovery.error));
     } else {
-        connectionStatus_->setText(tr("接收服务离线"));
+        if (discovery_.running()) discovery_.stop();
+        status = tr("接收服务离线 · 点击刷新重试");
+        connectionStatus_->setToolTip(manager_ ? QString::fromStdString(manager_->listenerError()) : QString());
     }
+    connectionStatus_->setText(status);
 }
 
 void MainWindow::addDirectPeer()
@@ -534,7 +655,7 @@ void MainWindow::addDirectPeer()
         }
         devices_->addDirect({"", tr("IP 直连").toStdString(), address,
                              static_cast<std::uint16_t>(port->value()), 0});
-        discovery_.probe(address);
+        if (discovery_.running()) discovery_.probe(address);
         updateActions();
         dialog.accept();
     });
@@ -564,13 +685,31 @@ void MainWindow::setDragActive(bool active)
     peerCard_->update();
 }
 
-void MainWindow::updateHistory()
+void MainWindow::refreshActivity()
 {
-    if (!history_) return;
+    std::map<std::string, Progress> pending;
+    {
+        std::lock_guard<std::mutex> guard(progressMutex_);
+        pending.swap(pendingProgress_);
+    }
+    for (const auto& entry : pending)
+        transfers_->updateTransfer(entry.second.record, entry.second.bytes);
+
     try {
-        historyView_->updateHistory(*history_);
+        if (historyQuery_.valid()) {
+            if (historyQuery_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+            auto records = historyQuery_.get();
+            if (history_ == querySource_ && historyView_->isVisible())
+                historyView_->updateHistory(records);
+            querySource_.reset();
+        }
+        if (!history_ || !historyDirty_ || !historyView_->isVisible()) return;
+        historyDirty_ = false;
+        querySource_ = history_;
+        historyQuery_ = std::async(std::launch::async, [history = history_] { return history->list(); });
     } catch (const std::exception& error) {
-        alert(QString::fromUtf8(error.what()));
+        if (querySource_ == history_) alert(tr("历史记录读取失败 · %1").arg(QString::fromUtf8(error.what())));
+        querySource_.reset();
     }
 }
 
@@ -583,23 +722,26 @@ void MainWindow::alert(const QString& message)
 bool MainWindow::acceptRequest(const ReceiveRequest& request)
 {
     if (stopping_) return false;
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + desktop_.confirmationTimeout;
     auto answer = std::make_shared<std::promise<bool>>();
     auto ready = answer->get_future();
     const auto token = serviceToken_;
-    QMetaObject::invokeMethod(this, [this, token, request, answer] {
-        if (*token && !stopping_) showIncoming(request, answer);
+    QMetaObject::invokeMethod(this, [this, token, request, answer, deadline] {
+        if (*token && !stopping_ && Clock::now() < deadline) showIncoming(request, answer, deadline);
         else answer->set_value(false);
     }, Qt::QueuedConnection);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (!stopping_ && std::chrono::steady_clock::now() < deadline) {
-        if (ready.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready)
-            return ready.get();
+    while (!stopping_ && Clock::now() < deadline) {
+        const auto poll = std::min(deadline, Clock::now() + std::chrono::milliseconds(100));
+        if (ready.wait_until(poll) == std::future_status::ready)
+            return ready.get() && !stopping_ && Clock::now() < deadline;
     }
     return false;
 }
 
 void MainWindow::showIncoming(const ReceiveRequest& request,
-                              const std::shared_ptr<std::promise<bool>>& answer)
+                              const std::shared_ptr<std::promise<bool>>& answer,
+                              std::chrono::steady_clock::time_point deadline)
 {
     const auto sender = QString::fromStdString(request.peer.name);
     auto box = std::make_unique<QMessageBox>(QMessageBox::Question, tr("接收请求"),
@@ -617,24 +759,31 @@ void MainWindow::showIncoming(const ReceiveRequest& request,
         for (const auto& entry : request.offer.files) names << QString::fromStdString(entry.rel_path);
         box->setDetailedText(names.join('\n'));
     }
-    connect(box.get(), &QMessageBox::finished, this, [answer](int result) {
-        answer->set_value(result == QMessageBox::Yes);
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0) {
+        answer->set_value(false);
+        return;
+    }
+    connect(box.get(), &QMessageBox::finished, this, [answer, deadline](int result) {
+        answer->set_value(result == QMessageBox::Yes && std::chrono::steady_clock::now() < deadline);
     });
-    QTimer::singleShot(60000, box.get(), &QMessageBox::reject);
+    QTimer::singleShot(static_cast<int>(remaining.count()), Qt::PreciseTimer, box.get(), &QMessageBox::reject);
     box.release()->open();
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* event)
 {
-    if (filesAction_->isEnabled() && event->mimeData()->hasUrls()) {
-        const auto urls = event->mimeData()->urls();
-        if (!urls.isEmpty() && std::all_of(urls.begin(), urls.end(), [](const auto& url) {
-                return url.isLocalFile();
-            })) {
-            setDragActive(true);
-            event->acceptProposedAction();
-        }
-    }
+    event->ignore();
+    if (!filesAction_->isEnabled() || !event->possibleActions().testFlag(Qt::CopyAction) ||
+        !event->mimeData()->hasUrls()) return;
+    const auto urls = event->mimeData()->urls();
+    if (urls.isEmpty() || !std::all_of(urls.begin(), urls.end(), [](const auto& url) {
+            return url.isLocalFile();
+        })) return;
+    setDragActive(true);
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }
 
 void MainWindow::dragLeaveEvent(QDragLeaveEvent* event)
@@ -646,13 +795,16 @@ void MainWindow::dragLeaveEvent(QDragLeaveEvent* event)
 void MainWindow::dropEvent(QDropEvent* event)
 {
     setDragActive(false);
-    if (!filesAction_->isEnabled()) return;
+    event->ignore();
+    if (!filesAction_->isEnabled() || !event->possibleActions().testFlag(Qt::CopyAction)) return;
+    const auto target = devices_->selectedDevice();
+    if (!target) return;
     QStringList paths;
     for (const auto& url : event->mimeData()->urls()) {
         if (!url.isLocalFile()) return;
         paths.append(url.toLocalFile());
     }
-    if (paths.isEmpty()) return;
-    sendFiles(paths);
-    event->acceptProposedAction();
+    if (!sendFiles(paths, *target)) return;
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }

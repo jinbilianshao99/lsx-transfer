@@ -8,6 +8,7 @@
 #include <future>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <thread>
 
@@ -18,6 +19,7 @@ namespace {
 struct Fixture {
     Fixture() : root(fs::temp_directory_path() / fs::u8path("lsx-transfer-" + randomId()))
     {
+        options.loopback_only = true;
         fs::create_directories(root);
     }
 
@@ -92,25 +94,30 @@ LSX_TEST(Transfer, DisconnectAndResume)
     Fixture fixture;
     const auto file = fixture.create("resume.bin", chunkSize * 4 + 10);
     std::atomic<bool> cancel{false};
-    std::uint64_t firstProgress = 0;
+    std::optional<std::uint64_t> firstProgress;
     bool resumed = false;
     TransferCallbacks callbacks;
     callbacks.progress = [&](const TransferRecord&, std::uint64_t count) {
         if (!resumed && count >= chunkSize) cancel = true;
-        if (resumed && firstProgress == 0) firstProgress = count;
+        if (resumed && !firstProgress.has_value()) firstProgress = count;
     };
     TransferManager sender(fixture.sendDevice, fixture.options, callbacks);
     TransferManager receiver(fixture.recvDevice, fixture.options, acceptEverything());
     receiver.listen(fixture.inbox);
     fixture.recvDevice.tcp_port = receiver.port();
-    LSX_EXPECT_EQ(sender.sendFiles(fixture.recvDevice, {file}, &cancel).status, "partial");
+    const auto interrupted = sender.sendFiles(fixture.recvDevice, {file}, &cancel);
+    LSX_EXPECT_EQ(interrupted.status, "partial");
     receiver.stop();
     LSX_EXPECT_TRUE(fixture.result(file).empty());
+    const auto partial = fixture.inbox / (".partial-" + interrupted.transfer_id) / file.filename();
+    const auto saved = fs::file_size(partial);
+    LSX_EXPECT_EQ(saved, chunkSize);
     receiver.listen(fixture.inbox);
     cancel = false;
     resumed = true;
     LSX_EXPECT_EQ(sender.sendFiles(fixture.recvDevice, {file}, &cancel).status, "ok");
-    LSX_EXPECT_EQ(firstProgress, chunkSize);
+    LSX_EXPECT_TRUE(firstProgress.has_value());
+    LSX_EXPECT_EQ(*firstProgress, saved);
     LSX_EXPECT_EQ(sha256File(fixture.result(file)), sha256File(file));
 }
 
@@ -232,6 +239,152 @@ LSX_TEST(Transfer, SharedDestinationSerializesTheSameBatch)
     LSX_EXPECT_EQ(sha256File(fixture.result(file)), sha256File(file));
 }
 
+LSX_TEST(Transfer, CallbackStopAndRestart)
+{
+    Fixture fixture;
+    TransferManager* manager = nullptr;
+    TransferRecord received;
+    unsigned applied = 0;
+    auto callbacks = acceptEverything();
+    callbacks.clipboard = [&](const DeviceInfo&, const std::string&) {
+        if (++applied == 1) manager->stop(); // 当前回调只请求停止，不同步等待自己
+    };
+    callbacks.finished = [&](const TransferRecord& record) { received = record; };
+    TransferManager receiver(fixture.recvDevice, fixture.options, callbacks);
+    manager = &receiver;
+    TransferManager sender(fixture.sendDevice, fixture.options);
+    receiver.listen(fixture.inbox);
+    fixture.recvDevice.tcp_port = receiver.port();
+    LSX_EXPECT_TRUE(receiver.listening());
+    const auto sent = sender.sendClipboard(fixture.recvDevice, "首次");
+    receiver.stop();
+    LSX_EXPECT_EQ(sent.status, "unconfirmed");
+    LSX_EXPECT_TRUE(sent.clipboard && received.clipboard);
+    LSX_EXPECT_EQ(received.status, "committed_unconfirmed");
+    LSX_EXPECT_EQ(applied, 1u);
+    LSX_EXPECT_TRUE(!receiver.listening() && !receiver.weakListening() && !receiver.receiving());
+    LSX_EXPECT_TRUE(receiver.listenerError().empty());
+    receiver.listen(fixture.inbox);
+    LSX_EXPECT_EQ(sender.sendClipboard(fixture.recvDevice, "第二次").status, "ok");
+    receiver.stop();
+    LSX_EXPECT_EQ(received.status, "ok");
+    LSX_EXPECT_EQ(applied, 2u);
+}
+
+LSX_TEST(Transfer, ClipboardFailureDoesNotAcknowledgeOrStopService)
+{
+    Fixture fixture;
+    auto callbacks = acceptEverything();
+    callbacks.clipboard = [](const DeviceInfo&, const std::string& text) {
+        if (text == "first") throw std::runtime_error("本地写入失败：private-output.txt");
+    };
+    callbacks.finished = [](const TransferRecord&) { throw 1; };
+    TransferManager receiver(fixture.recvDevice, fixture.options, callbacks);
+    receiver.listen(fixture.inbox);
+    fixture.recvDevice.tcp_port = receiver.port();
+    TransferManager sender(fixture.sendDevice, fixture.options);
+    const auto first = sender.sendClipboard(fixture.recvDevice, "first");
+    LSX_EXPECT_EQ(first.status, "failed");
+    LSX_EXPECT_TRUE(first.error.find("private-output.txt") == std::string::npos);
+    LSX_EXPECT_TRUE(receiver.listening());
+    LSX_EXPECT_EQ(sender.sendClipboard(fixture.recvDevice, "").status, "ok");
+}
+
+LSX_TEST(Transfer, DelayedDirectoryAndWindowedMultiFileResume)
+{
+    Fixture fixture;
+    fixture.options.block_size = 8192;
+    fixture.options.tcp_window = 4;
+    const std::vector<fs::path> files{
+        fixture.create("first", 913), fixture.create("second", 65549), fixture.create("empty", 0)};
+    TransferManager receiver(fixture.recvDevice, fixture.options, acceptEverything());
+    bool failed = false;
+    try {
+        receiver.listen(files[0], true);
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    LSX_EXPECT_TRUE(failed && !receiver.listening() && !receiver.listenerError().empty());
+    receiver.listen(fixture.inbox, true);
+    LSX_EXPECT_TRUE(receiver.listening() && receiver.listenerError().empty());
+    LSX_EXPECT_TRUE(!fs::exists(fixture.inbox));
+    fixture.recvDevice.tcp_port = receiver.port();
+    std::atomic<bool> cancel{false};
+    bool firstSend = true;
+    std::optional<std::uint64_t> initial;
+    TransferCallbacks callbacks;
+    callbacks.progress = [&](const TransferRecord&, std::uint64_t count) {
+        if (firstSend && count > 913) cancel = true;
+        if (!firstSend && !initial.has_value()) initial = count;
+    };
+    TransferManager sender(fixture.sendDevice, fixture.options, callbacks);
+    const auto interrupted = sender.sendFiles(fixture.recvDevice, files, &cancel);
+    LSX_EXPECT_EQ(interrupted.status, "partial");
+    receiver.stop();
+    const auto stage = fixture.inbox / (".partial-" + interrupted.transfer_id);
+    std::uint64_t saved = 0;
+    for (const auto& path : files) saved += fs::file_size(stage / path.filename());
+    LSX_EXPECT_TRUE(saved >= 913 + 8192 && saved < interrupted.total_bytes);
+    cancel = false;
+    firstSend = false;
+    receiver.listen(fixture.inbox);
+    const auto retried = sender.sendFiles(fixture.recvDevice, files);
+    LSX_EXPECT_EQ(retried.status, "ok");
+    LSX_EXPECT_EQ(retried.transfer_id, interrupted.transfer_id);
+    LSX_EXPECT_TRUE(initial.has_value());
+    LSX_EXPECT_EQ(*initial, saved);
+    for (const auto& file : files) LSX_EXPECT_EQ(sha256File(file), sha256File(fixture.result(file)));
+    initial.reset();
+    LSX_EXPECT_EQ(sender.sendFiles(fixture.recvDevice, files).status, "ok");
+    LSX_EXPECT_TRUE(initial.has_value());
+    LSX_EXPECT_EQ(*initial, retried.total_bytes);
+}
+
+LSX_TEST(Transfer, UnlistedStageItemsAreKeptOutOfPublishedBatch)
+{
+    Fixture fixture;
+    const auto file = fixture.create("report.txt", 8192);
+    std::atomic<bool> cancel{false};
+    TransferCallbacks callbacks;
+    callbacks.progress = [&](const TransferRecord&, std::uint64_t count) {
+        if (count) cancel = true;
+    };
+    TransferManager receiver(fixture.recvDevice, fixture.options, acceptEverything());
+    receiver.listen(fixture.inbox);
+    fixture.recvDevice.tcp_port = receiver.port();
+    TransferManager sender(fixture.sendDevice, fixture.options, callbacks);
+    const auto interrupted = sender.sendFiles(fixture.recvDevice, {file}, &cancel);
+    LSX_EXPECT_EQ(interrupted.status, "partial");
+    receiver.stop();
+    const auto notes = fixture.inbox / (".partial-" + interrupted.transfer_id) / "notes.txt";
+    std::ofstream(notes) << "local notes";
+    receiver.listen(fixture.inbox);
+    const auto retried = sender.sendFiles(fixture.recvDevice, {file});
+    receiver.stop();
+    LSX_EXPECT_EQ(retried.status, "partial");
+    LSX_EXPECT_TRUE(fs::exists(notes));
+    LSX_EXPECT_TRUE(fixture.result(file).empty());
+}
+
+LSX_TEST(Transfer, ChangedSourceNeedsNewManifest)
+{
+    Fixture fixture;
+    const auto file = fixture.create("growing.log", 64);
+    TransferCallbacks callbacks;
+    callbacks.progress = [&](const TransferRecord&, std::uint64_t count) {
+        if (!count) std::ofstream(file, std::ios::app) << "new line\n";
+    };
+    TransferManager receiver(fixture.recvDevice, fixture.options, acceptEverything());
+    receiver.listen(fixture.inbox);
+    fixture.recvDevice.tcp_port = receiver.port();
+    TransferManager sender(fixture.sendDevice, fixture.options, callbacks);
+    const auto result = sender.sendFiles(fixture.recvDevice, {file});
+    receiver.stop();
+    LSX_EXPECT_EQ(result.status, "partial");
+    LSX_EXPECT_TRUE(result.error.find("源文件已改变") != std::string::npos);
+    LSX_EXPECT_TRUE(fixture.result(file).empty());
+}
+
 #ifdef LSX_TRANSFER_WITH_UDT
 LSX_TEST(Transfer, HruftFilesAndResume)
 {
@@ -245,17 +398,20 @@ LSX_TEST(Transfer, HruftFilesAndResume)
     fixture.options.transport = FileTransport::Hruft;
     std::atomic<bool> cancel{false};
     TransferCallbacks callbacks;
-    std::uint64_t resumeOffset = 0;
+    std::optional<std::uint64_t> resumeOffset;
     bool firstSend = true;
     callbacks.progress = [&](const TransferRecord&, std::uint64_t bytes) {
         if (firstSend && bytes >= chunkSize) cancel = true;
-        if (!firstSend && resumeOffset == 0) resumeOffset = bytes;
+        if (!firstSend && !resumeOffset.has_value()) resumeOffset = bytes;
     };
     TransferManager sender(fixture.sendDevice, fixture.options, callbacks);
     auto interrupted = sender.sendFiles(fixture.recvDevice, {file}, &cancel);
     if (interrupted.status != "partial") std::cerr << interrupted.error << '\n';
     LSX_EXPECT_EQ(interrupted.status, "partial");
     receiver.stop();
+    const auto partial = fixture.inbox / (".partial-" + interrupted.transfer_id) / file.filename();
+    const auto saved = fs::file_size(partial);
+    LSX_EXPECT_TRUE(saved >= chunkSize && saved < fs::file_size(file));
     receiver.listen(fixture.inbox);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (!receiver.weakListening() && std::chrono::steady_clock::now() < deadline)
@@ -263,10 +419,20 @@ LSX_TEST(Transfer, HruftFilesAndResume)
     LSX_EXPECT_TRUE(receiver.weakListening());
     cancel = false;
     firstSend = false;
+    auto tcpOptions = fixture.options;
+    tcpOptions.transport = FileTransport::Tcp;
+    TransferManager tcpSender(fixture.sendDevice, tcpOptions);
+    const auto other = fixture.create("concurrent-tcp.bin", chunkSize * 2);
+    auto parallel = std::async(std::launch::async, [&] {
+        return tcpSender.sendFiles(fixture.recvDevice, {other});
+    });
     const auto retried = sender.sendFiles(fixture.recvDevice, {file}, &cancel);
+    LSX_EXPECT_EQ(parallel.get().status, "ok");
+    LSX_EXPECT_EQ(sha256File(fixture.result(other)), sha256File(other));
     if (retried.status != "ok") std::cerr << retried.error << '\n';
     LSX_EXPECT_EQ(retried.status, "ok");
-    LSX_EXPECT_TRUE(resumeOffset >= chunkSize);
+    LSX_EXPECT_TRUE(resumeOffset.has_value());
+    LSX_EXPECT_EQ(*resumeOffset, saved);
     LSX_EXPECT_EQ(sha256File(fixture.result(file)), sha256File(file));
 }
 #endif

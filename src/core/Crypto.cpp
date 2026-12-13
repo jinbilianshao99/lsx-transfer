@@ -17,6 +17,7 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace lsx::transfer {
 namespace crypto = LSX_LIB::Crypto;
@@ -157,33 +158,41 @@ void packChunk(Chunk& chunk, const Bytes& source, const Bytes& key, bool encrypt
 {
     if (source.empty() || source.size() > chunkSize)
         throw std::runtime_error("数据块大小无效");
-    chunk.raw_size = static_cast<std::uint32_t>(source.size());
-    chunk.compressed = false;
-    chunk.gzip = false;
-    chunk.encrypted = encrypt;
-    chunk.payload = source;
+    if (encrypt && key.size() != 32) throw std::runtime_error("加密密钥无效");
+
+    // Keep the old chunk intact until every operation has succeeded. The source
+    // can even alias chunk.payload when a caller repacks an existing block.
+    const auto rawSize = static_cast<std::uint32_t>(source.size());
+    Bytes payload;
     if (source.size() >= 1024) {
-        auto compressed = gzip ? compress::gzipCompress(source, compress::Level::Default) :
-                                 compress::deflate(source.data(), source.size(), compress::Level::Default);
-        if (!compressed.empty() && compressed.size() < source.size()) {
-            chunk.payload = std::move(compressed);
-            chunk.compressed = true;
-            chunk.gzip = gzip;
-        }
+        auto candidate = gzip ? compress::gzipCompress(source, compress::Level::Default) :
+                                compress::deflate(source.data(), source.size(), compress::Level::Default);
+        if (!candidate.empty() && candidate.size() < source.size()) payload = std::move(candidate);
     }
-    if (!encrypt) return;
-    if (key.size() != 32) throw std::runtime_error("加密密钥无效");
-    const auto iv = randomBytes(ivSize);
-    const crypto::Aes aes(derive(key, "lsx-transfer chunk aes v1"));
-    if (!aes.valid()) throw std::runtime_error("AES 初始化失败");
-    const auto encrypted = aes.cbcEncrypt(chunk.payload, iv);
-    if (encrypted.empty()) throw std::runtime_error("AES 加密失败");
-    Bytes input = iv;
-    input.insert(input.end(), encrypted.begin(), encrypted.end());
-    const auto mac = authenticate(derive(key, "lsx-transfer chunk mac v1"), input);
-    chunk.payload = iv;
-    chunk.payload.insert(chunk.payload.end(), mac.begin(), mac.end());
-    chunk.payload.insert(chunk.payload.end(), encrypted.begin(), encrypted.end());
+    const bool compressed = !payload.empty();
+    if (encrypt) {
+        const auto iv = randomBytes(ivSize);
+        const crypto::Aes aes(derive(key, "lsx-transfer chunk aes v1"));
+        if (!aes.valid()) throw std::runtime_error("AES 初始化失败");
+        const auto encrypted = aes.cbcEncrypt(compressed ? payload : source, iv);
+        if (encrypted.empty()) throw std::runtime_error("AES 加密失败");
+
+        // Authenticate IV || ciphertext; v1 transmits IV || tag || ciphertext.
+        payload.clear();
+        payload.reserve(ivSize + macSize + encrypted.size());
+        payload.insert(payload.end(), iv.begin(), iv.end());
+        payload.insert(payload.end(), encrypted.begin(), encrypted.end());
+        const auto mac = authenticate(derive(key, "lsx-transfer chunk mac v1"), payload);
+        payload.insert(payload.begin() + ivSize, mac.begin(), mac.end());
+    } else if (!compressed) {
+        payload = source;
+    }
+
+    chunk.payload.swap(payload);
+    chunk.raw_size = rawSize;
+    chunk.compressed = compressed;
+    chunk.gzip = compressed && gzip;
+    chunk.encrypted = encrypt;
 }
 
 Bytes unpackChunk(const Chunk& chunk, const Bytes& key, bool requireEncryption)
@@ -192,27 +201,30 @@ Bytes unpackChunk(const Chunk& chunk, const Bytes& key, bool requireEncryption)
     if (chunk.raw_size == 0 || chunk.raw_size > chunkSize || payload.empty() ||
         payload.size() > chunkSize + 64) throw std::runtime_error("数据块大小无效");
     if (requireEncryption && !chunk.encrypted) throw std::runtime_error("对端未启用加密");
-    Bytes result = payload;
+    Bytes result;
     if (chunk.encrypted) {
         if (key.size() != 32 || payload.size() < ivSize + macSize + 16 ||
             (payload.size() - ivSize - macSize) % 16 != 0)
             throw std::runtime_error("密文长度或密钥无效");
         const Bytes iv(payload.begin(), payload.begin() + ivSize);
-        const Bytes encrypted(payload.begin() + ivSize + macSize, payload.end());
-        Bytes input = iv;
-        input.insert(input.end(), encrypted.begin(), encrypted.end());
+        Bytes input;
+        input.reserve(payload.size() - macSize);
+        input.insert(input.end(), iv.begin(), iv.end());
+        input.insert(input.end(), payload.begin() + ivSize + macSize, payload.end());
         const auto expected = authenticate(derive(key, "lsx-transfer chunk mac v1"), input);
         if (!verifyMac(expected, payload.data() + ivSize))
             throw std::runtime_error("数据块 MAC 校验失败");
+        input.erase(input.begin(), input.begin() + ivSize);
         const crypto::Aes aes(derive(key, "lsx-transfer chunk aes v1"));
-        result = aes.cbcDecrypt(encrypted, iv);
+        result = aes.cbcDecrypt(input, iv);
         if (result.empty()) throw std::runtime_error("AES 解密失败");
     }
     if (chunk.compressed) {
         // 直接用 liblsx 内置 miniz 的定长接口，避免 inflate 在声明长度不足时继续扩容。
         Bytes expanded(chunk.raw_size);
-        const auto* input = result.data();
-        auto size = result.size();
+        const auto& encoded = chunk.encrypted ? result : payload;
+        const auto* input = encoded.data();
+        auto size = encoded.size();
         std::uint32_t checksum = 0;
         if (chunk.gzip) {
             constexpr std::size_t gzipHeader = 10, gzipTrailer = 8;
@@ -235,7 +247,11 @@ Bytes unpackChunk(const Chunk& chunk, const Bytes& key, bool requireEncryption)
         if (length != expanded.size() ||
             (chunk.gzip && compress::crc32(expanded.data(), expanded.size()) != checksum))
             throw std::runtime_error("解压后的长度或校验和无效");
-        result = std::move(expanded);
+        return expanded;
+    }
+    if (!chunk.encrypted) {
+        if (payload.size() != chunk.raw_size) throw std::runtime_error("数据块长度不匹配");
+        return payload;
     }
     if (result.size() != chunk.raw_size) throw std::runtime_error("数据块长度不匹配");
     return result;
