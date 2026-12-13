@@ -106,9 +106,9 @@ if(NOT LSX_DEVELOPMENT_PACKAGE)
         string(TOLOWER "${name}" name)
         list(APPEND in_package "${name}")
     endforeach()
-    set(windows_dlls advapi32 bcrypt bcryptprimitives cabinet cfgmgr32 comctl32 comdlg32
-        crypt32 d2d1 d3d11 d3d12 d3dcompiler_47 dbghelp dnsapi dwmapi dwrite dxgi dxguid
-        gdi32 glu32 hid imm32 iphlpapi kernel32 kernelbase mpr msimg32 msvcrt netapi32
+    set(windows_dlls advapi32 authz bcrypt bcryptprimitives cabinet cfgmgr32 comctl32 comdlg32
+        crypt32 d2d1 d3d9 d3d11 d3d12 d3dcompiler_47 dbghelp dnsapi dwmapi dwrite dxgi dxguid
+        gdi32 glu32 hid imm32 iphlpapi kernel32 kernelbase mpr msimg32 mscms msvcrt netapi32
         ntdll ole32 oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi
         shcore shell32 shlwapi user32 userenv ucrtbase usp10 uxtheme version winhttp
         wininet winmm winspool wintrust wldap32 ws2_32 wtsapi32)
