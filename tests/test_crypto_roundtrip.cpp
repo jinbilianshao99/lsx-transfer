@@ -105,3 +105,28 @@ LSX_TEST(Crypto, RepackPreservesState)
     LSX_EXPECT_EQ(chunk.rel_path, "data.bin");
     LSX_EXPECT_EQ(chunk.offset, 4096u);
 }
+
+namespace {
+void checkSingleStream(bool gzip)
+{
+    // v1 permits one DEFLATE stream (or one gzip member), not a concatenation.
+    Chunk chunk;
+    const Bytes raw(4096, 'A');
+    packChunk(chunk, raw, {}, false, gzip);
+    LSX_EXPECT_TRUE(chunk.compressed && chunk.gzip == gzip);
+    LSX_EXPECT_EQ(unpackChunk(chunk, {}, false), raw);
+
+    const auto stream = chunk.payload;
+    chunk.payload.insert(chunk.payload.end(), stream.begin(), stream.end());
+    bool rejected = false;
+    try {
+        (void)unpackChunk(chunk, {}, false);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    LSX_EXPECT_TRUE(rejected);
+}
+} // namespace
+
+LSX_TEST(Crypto, OneDeflateStreamPerChunk) { checkSingleStream(false); }
+LSX_TEST(Crypto, OneGzipMemberPerChunk) { checkSingleStream(true); }

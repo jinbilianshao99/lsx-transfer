@@ -34,7 +34,7 @@ TransferPanel::Row& TransferPanel::rowFor(const TransferRecord& record)
         tr("%1 · %2").arg(direction, QString::fromStdString(record.peer_name)));
     setItem(0, 0, device.release());
     auto name = QString::fromStdString(record.display_name);
-    if (record.file_count > 1) name = tr("%1 等 %2 个文件").arg(name).arg(record.file_count);
+    if (record.file_count > 1) name = tr("%1 等 %2 个文件").arg(name, QString::number(record.file_count));
     if (name.isEmpty()) name = record.clipboard ? tr("剪贴板") : tr("文件");
     auto content = std::make_unique<QTableWidgetItem>(name);
     content->setToolTip(name);
@@ -63,7 +63,9 @@ void TransferPanel::complete(const TransferRecord& record)
     auto& row = rowFor(record);
     if (record.status == "ok" || record.status == "committed_unconfirmed") row.progress->setValue(100);
     row.status->setText(transferStatus(record.status));
-    row.status->setToolTip(QString::fromStdString(record.error));
+    const auto report = record.status == "ok" ? QString() : transferReport(record, diagnoseTransfer(record));
+    row.status->setData(Qt::UserRole, report);
+    row.status->setToolTip(report.isEmpty() ? report : tr("双击查看诊断\n%1").arg(report));
     if (row.complete) return;
     row.complete = true;
     completed_.push_back(record.id);

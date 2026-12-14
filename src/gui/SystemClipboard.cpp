@@ -65,6 +65,8 @@ std::optional<QString> readSystemClipboard(QWidget& owner)
 bool writeSystemClipboard(QWidget& owner, const QString& text)
 {
 #ifdef _WIN32
+    // CF_UNICODETEXT ends at the first NUL. Fail before clearing the old clipboard.
+    if (text.contains(QChar::Null)) return false;
     // 使用 Win32 的 HGLOBAL 转移文本所有权，避免在不同 CRT 的堆之间传递文本缓冲区。
     const auto size = (static_cast<std::size_t>(text.size()) + 1) * sizeof(wchar_t);
     const auto memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);

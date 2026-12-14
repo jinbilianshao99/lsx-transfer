@@ -1,4 +1,5 @@
 #include "DiscoveryRole.h"
+#include "cli/DiscoveryListing.h"
 #include "core/Crypto.h"
 #include "core/Discovery.h"
 #include "core/History.h"
@@ -16,10 +17,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -35,6 +36,26 @@ void flushOutput(const char* message = "标准输出写入失败")
 {
     std::cout.flush();
     if (!std::cout) throw std::runtime_error(message);
+}
+
+// Only fixed CLI messages may bypass JSON-mode error redaction.
+struct PublicError : std::runtime_error {
+    explicit PublicError(const char* message) : std::runtime_error(message) {}
+};
+
+struct UsageError : PublicError {
+    using PublicError::PublicError;
+};
+
+// Display only. Keep one row per record and never turn tabs in a device
+// name or a multiline diagnostic into extra TSV fields or rows.
+std::string singleLine(std::string text)
+{
+    for (char& c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte == 0x7f) c = ' ';
+    }
+    return text;
 }
 
 void writeClipboard(const std::string& text, bool framed)
@@ -58,7 +79,7 @@ std::string readClipboard()
 {
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1)
-        throw std::runtime_error("无法设置标准输入为二进制模式");
+        throw PublicError("[prepare/stdin] 无法设置标准输入为二进制模式，请检查输入管道。");
 #endif
     std::string text;
     char block[8192];
@@ -66,17 +87,12 @@ std::string readClipboard()
         const auto requested = (std::min)(sizeof(block), chunkSize + 1 - text.size());
         const auto received = std::fread(block, 1, requested, stdin);
         if (std::ferror(stdin) || (received != requested && !std::feof(stdin)))
-            throw std::runtime_error("读取剪贴板文本失败");
+            throw PublicError("[prepare/stdin] 读取剪贴板文本失败，请检查输入文件或管道。");
         text.append(block, received);
         if (received != requested) break;
     }
     return text;
 }
-
-// Only these fixed usage messages may bypass JSON-mode error redaction.
-struct UsageError : std::runtime_error {
-    explicit UsageError(const char* message) : std::runtime_error(message) {}
-};
 
 std::uint16_t parsePort(const std::string& text)
 {
@@ -120,7 +136,58 @@ struct Arguments {
     std::uint16_t port = 45679;
 };
 
-// Only one-shot senders own stdout in JSON mode. Keep all strings on an
+// "--" protects literal filenames, including a file named "--json".
+std::size_t takeJsonFlags(std::vector<std::string>& args)
+{
+    const auto end = std::find(args.begin(), args.end(), "--");
+    const auto firstRemoved = std::remove(args.begin(), end, "--json");
+    const auto count = end - firstRemoved;
+    args.erase(firstRemoved, end);
+    return static_cast<std::size_t>(count);
+}
+
+void printDiagnostic(std::ostream& stream, const Diagnostic& diagnostic)
+{
+    stream << '[' << diagnostic.stage << '/' << diagnostic.code << "] "
+           << singleLine(diagnostic.message) << "\n提示：" << singleLine(diagnostic.hint) << '\n';
+}
+
+// Deliberately independent of profiles and transfer callbacks. A broken INI or
+// missing key must not prevent checking the selected TCP endpoint.
+int testConnection(const std::vector<std::string>& args, std::size_t jsonCount)
+{
+    Diagnostic d;
+    try {
+        if (args.size() != 3 || jsonCount > 1 || !Discovery::isPeerAddress(args[1]))
+            throw UsageError("请指定一个有效的对端 IPv4 地址和 TCP 端口，--json 最多一次");
+        const DeviceInfo peer{"", "", args[1], parsePort(args[2]), 0};
+        d = checkConnection(peer);
+    } catch (const UsageError& error) {
+        d = {false, "target", "invalid_endpoint", error.what(),
+             "用法：lsx-transfer-cli --test-connection IP PORT [--json]；使用接收端的传输端口。"};
+    } catch (const std::exception&) {
+        d = {false, "target", "check_failed", "无法完成连接测试",
+             "请检查本机网络是否可用，稍后重试。"};
+    }
+    const bool invalid = d.code == "invalid_endpoint";
+    if (jsonCount) {
+        // Only expose the core's fixed diagnostics. Never echo argv, exception
+        // details or packet contents. Replace control bytes before JSON quoting.
+        std::cout << "{\"version\":1,\"kind\":\"connection\",\"ok\":" << (d.ok ? "true" : "false")
+                  << ",\"status\":\"" << (d.ok ? "ok" : invalid ? "invalid_arguments" : "failed")
+                  << "\",\"stage\":" << std::quoted(singleLine(d.stage))
+                  << ",\"code\":" << std::quoted(singleLine(d.code))
+                  << ",\"message\":" << std::quoted(singleLine(d.message))
+                  << ",\"hint\":" << std::quoted(singleLine(d.hint)) << "}\n";
+    } else {
+        std::cout << (d.ok ? "连接测试通过 " : "连接测试未通过 ");
+        printDiagnostic(std::cout, d);
+    }
+    flushOutput("连接测试结果写入失败");
+    return d.ok ? 0 : invalid ? 2 : 1;
+}
+
+// Legacy send JSON has a separate, stable schema. Keep all strings on an
 // allowlist: error messages, transfer IDs, credentials and paths are private.
 struct SendResult {
     bool json = false, clipboard = false;
@@ -128,15 +195,11 @@ struct SendResult {
     std::optional<std::size_t> file_count;
     std::optional<std::uint64_t> total_bytes;
 
-    void parseFlag(std::vector<std::string>& args)
+    void parseFlag(const std::vector<std::string>& args, std::size_t count)
     {
-        const auto end = std::find(args.begin(), args.end(), "--");
-        const auto firstRemoved = std::remove(args.begin(), end, "--json");
-        const auto count = end - firstRemoved;
         if (!count) return;
-        args.erase(firstRemoved, end);
         if (args.empty() || (args.front() != "--send" && args.front() != "--clipboard"))
-            throw std::runtime_error("--json 仅支持 --send 或 --clipboard，文件名请放在 -- 之后");
+            throw std::runtime_error("--json 仅支持 --send、--clipboard 或 --test-connection，文件名请放在 -- 之后");
         json = true;
         clipboard = args.front() == "--clipboard";
         if (count != 1) throw UsageError("--json 只能指定一次");
@@ -233,24 +296,27 @@ int run(const std::vector<std::string>& args, SendResult& result)
         std::cout <<
             "lsx-transfer-cli --version | --selftest | --discover [NAME] [PORT]\n"
             "                 --generate-key | --set-key (stdin) | --history\n"
+            "                 --test-connection IP PORT [--json] (TCP challenge only; no key, file or UDP test)\n"
+            "                 连接测试退出码：0 握手响应正常，1 测试失败，2 参数错误\n"
             "                 --listen [--accept] [--framed] [--no-discovery] [--loopback-only] [--] [DESTINATION]\n"
             "                 stdout: UTF-8 + LF; --framed: 4-byte big-endian length + UTF-8\n"
             "                 --send IP PORT [--json] [--] FILE... | --clipboard IP PORT [--json] (UTF-8 stdin)\n"
-            "                 --json: one send result on stdout; diagnostics on stderr; do not auto-retry unconfirmed\n";
+            "                 --json: one result on stdout; transfer diagnostics on stderr; do not auto-retry unconfirmed\n";
         return 0;
     }
 
     if (command == "--discover") {
         std::signal(SIGINT, interrupt);
         std::signal(SIGTERM, interrupt);
+        std::cerr << "这里只发现设备，不启动接收。请在对方启动接收后，用 --test-connection IP PORT 测试传输端口。\n";
         DeviceInfo self{"probe-" + randomId(), args.size() > 1 ? args[1] : hostName(), "",
                         options.port, 0};
-        std::set<std::string> seen;
+        cli::DiscoveryListing listing;
         std::atomic<bool> outputFailed{false};
         Discovery discovery;
         discovery.start(self, [&](const DeviceInfo& peer) {
-            if (seen.insert(peer.device_id).second) {
-                std::cout << peer.name << " " << peer.ip << ":" << peer.tcp_port
+            if (listing.update(peer)) {
+                std::cout << singleLine(peer.name) << " " << peer.ip << ":" << peer.tcp_port
                           << (isDiscoveryProbe(peer.device_id) ? " [仅发现]" : " [接收状态未验证]")
                           << std::endl;
                 if (!std::cout) outputFailed = true;
@@ -264,11 +330,8 @@ int run(const std::vector<std::string>& args, SendResult& result)
     }
 
     const auto path = Settings::configPath();
-    auto settings = Settings::load(path);
-    if (command == "--generate-key" || command == "--set-key") {
-        if (command == "--generate-key") {
-            settings.transfer.key = randomBytes(32);
-        } else {
+    if (command == "--set-key") {
+        Settings::importKey(path, [] {
             // A 32-byte key is 44 Base64 characters; allow CR before LF.
             // Preserve embedded NULs so the canonical decoder can reject them.
             char line[44 + 2];
@@ -277,35 +340,45 @@ int run(const std::vector<std::string>& args, SendResult& result)
             const auto length = std::cin.gcount() - (std::cin.eof() ? 0 : 1);
             std::string key(line, static_cast<std::size_t>(length));
             if (!key.empty() && key.back() == '\r') key.pop_back();
-            settings.transfer.key = keyFromBase64(key);
-        }
+            return keyFromBase64(key);
+        });
+        return 0;
+    }
+    auto settings = Settings::load(path);
+    if (command == "--generate-key") {
+        settings.transfer.key = randomBytes(32);
+        const auto requestedKey = settings.transfer.key;
         settings.save(path);
-        if (command == "--generate-key") {
-            std::cout << keyToBase64(settings.transfer.key) << '\n';
-            flushOutput("共享密钥已保存，但标准输出写入失败。请在同一配置的图形界面设置中显示或复制密钥。");
-        }
+        if (settings.transfer.key != requestedKey)
+            throw std::runtime_error("共享密钥已被其他实例修改，本次指定的密钥未保存，请核对后重试");
+        std::cout << keyToBase64(settings.transfer.key) << '\n';
+        flushOutput("共享密钥已保存，但标准输出写入失败。请在同一配置的图形界面设置中显示或复制密钥。");
         return 0;
     }
 
     if (command == "--send" && settings.transfer.transport == FileTransport::Hruft) {
         if (!hruftAvailable())
-            throw std::runtime_error("当前构建未包含 HRUFT，请在设置中选择 TCP 或将 transport 改为 tcp");
+            throw PublicError("[prepare/hruft_unavailable] 当前构建未包含 HRUFT，请在设置中选择 TCP 或将 transport 改为 tcp。");
         if (options.port == Discovery::kDiscoveryPort)
-            throw std::runtime_error("UDP 45678 用于设备发现，请改用 TCP 或指定其他传输端口");
+            throw PublicError("[prepare/reserved_port] UDP 45678 用于设备发现，请改用 TCP 或指定其他传输端口。");
     }
     if (command != "--history" && settings.transfer.key.empty())
-        throw std::runtime_error("请先用 --generate-key 或 --set-key 配置共享密钥");
-    History history(settings.history_path);
+        throw PublicError("[prepare/missing_key] 本机尚未配对：用 --set-key 导入对端的共享密钥。仅在双方都没有密钥时，在一端运行 --generate-key。");
+    // Open on first use, as in the GUI. Failure to open is a history error,
+    // not a failed transfer. An explicit --history must still report it.
+    const auto history = History::lazy(settings.history_path);
     if (command == "--history") {
-        for (const auto& record : history.list()) {
-            std::cout << record.started_at << '\t' << record.direction << '\t' << record.status << '\t'
-                      << record.peer_name << '\t' << record.peer_ip << '\t' << record.file_count << '\t'
-                      << record.total_bytes << '\t' << record.error << '\n';
+        for (const auto& record : history->list()) {
+            std::cout << record.started_at << '\t' << singleLine(record.direction) << '\t'
+                      << singleLine(record.status) << '\t' << singleLine(record.peer_name) << '\t'
+                      << singleLine(record.peer_ip) << '\t' << record.file_count << '\t'
+                      << record.total_bytes << '\t' << singleLine(record.error) << '\n';
         }
         return 0;
     }
 
     std::mutex output;
+    bool historyWarning = false; // protected by output; reset on the next successful write
     std::atomic<bool> outputFailed{false};
     TransferCallbacks callbacks;
     auto nextProgress = (std::chrono::steady_clock::time_point::min)();
@@ -326,15 +399,20 @@ int run(const std::vector<std::string>& args, SendResult& result)
     callbacks.finished = [&](const TransferRecord& record) {
         bool saved = true;
         try {
-            history.add(record);
+            history->add(record);
         } catch (...) {
             saved = false; // Persistence is separate from the peer's confirmation.
         }
         std::lock_guard<std::mutex> lock(output);
-        std::cerr << record.direction << ' ' << record.status;
-        if (!result.json && !record.error.empty()) std::cerr << " " << record.error;
-        std::cerr << '\n';
-        if (!saved) std::cerr << "历史记录写入失败，不影响上述传输结果\n";
+        std::cerr << record.direction << ' ' << record.status << '\n';
+        if (record.status != "ok") printDiagnostic(std::cerr, diagnoseTransfer(record));
+        if (!saved && !historyWarning)
+            std::cerr << "历史记录写入失败，不影响上述传输结果；请检查历史数据库路径和权限\n";
+        historyWarning = !saved;
+    };
+    callbacks.authFailure = [&](const Diagnostic& failure) {
+        std::lock_guard<std::mutex> lock(output);
+        printDiagnostic(std::cerr, failure);
     };
     callbacks.clipboard = [&](const DeviceInfo&, const std::string& text) {
         std::lock_guard<std::mutex> lock(output);
@@ -362,7 +440,14 @@ int run(const std::vector<std::string>& args, SendResult& result)
         std::signal(SIGINT, interrupt);
         std::signal(SIGTERM, interrupt);
         TransferManager receiver(settings.device, settings.transfer, callbacks);
-        receiver.listen(settings.destination);
+        try {
+            receiver.listen(settings.destination);
+        } catch (const fs::filesystem_error&) {
+            throw PublicError("[listen/destination] 无法准备接收目录；请检查路径、写入权限和可用空间。");
+        } catch (const std::exception&) {
+            std::cerr << "[listen/start] 接收未启动；请检查端口是否已被桌面版或其他进程占用，以及监听权限。\n";
+            throw; // Also show the original bind/initialization error.
+        }
         Discovery discovery;
         bool discovering = false;
         if (!options.no_discovery && !settings.transfer.loopback_only) {
@@ -425,12 +510,17 @@ int main(int argc, char** argv)
             args.emplace_back(argv[i]);
 #endif
         }
+        const auto jsonCount = takeJsonFlags(args);
+        if (!args.empty() && args.front() == "--test-connection")
+            return testConnection(args, jsonCount);
         SendResult result;
         int code = 1;
         try {
-            result.parseFlag(args);
+            result.parseFlag(args, jsonCount);
             code = run(args, result);
-        } catch (const UsageError& error) {
+        } catch (const Settings::InvalidStoredKey& error) {
+            std::cerr << "[prepare/invalid_key] " << error.what() << '\n';
+        } catch (const PublicError& error) {
             std::cerr << error.what() << '\n';
         } catch (const std::exception&) {
             if (!result.json) throw;

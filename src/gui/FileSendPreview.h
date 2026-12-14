@@ -92,6 +92,9 @@ public:
         layout->addWidget(buttons);
 
         connect(&watcher_, &QFutureWatcher<Summary>::finished, this, [this] {
+            // A queued completion can still be delivered after Cancel but before
+            // the modal dialog is destroyed. The user's decision is final.
+            if (cancelled_) return;
             if (watcher_.isCanceled()) {
                 note_->setText(tr("无法读取文件信息，请取消并重新选择。"));
                 return;
@@ -122,11 +125,18 @@ public:
 
     void accept() override
     {
-        if (!send_->isEnabled()) return;
+        if (cancelled_ || !send_->isEnabled()) return;
         send_->setEnabled(false);
         confirming_ = true;
         note_->setText(tr("正在复核文件信息，仍可取消…"));
         inspectAsync();
+    }
+
+    void reject() override
+    {
+        cancelled_ = true;
+        if (watcher_.isRunning()) watcher_.cancel();
+        QDialog::reject();
     }
 
 private:
@@ -263,6 +273,6 @@ private:
     QPushButton* send_ = nullptr;
     std::shared_ptr<const Paths> files_;
     std::vector<Stamp> stamps_;
-    bool confirming_ = false;
+    bool confirming_ = false, cancelled_ = false;
     QFutureWatcher<Summary> watcher_;
 };

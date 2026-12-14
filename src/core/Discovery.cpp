@@ -346,7 +346,7 @@ void Discovery::probe(const std::string& ip)
 {
     initializeNetworking();
     in_addr address{};
-    if (inet_pton(AF_INET, ip.c_str(), &address) != 1) return;
+    if (!detail::parsePeerAddress(ip, address)) return;
     std::lock_guard<std::mutex> lock(probeMutex_);
     // 同一批次只保留一次探测，避免重复刷新挤掉其他待发现设备。
     if (!stop_ && probes_.size() < 32 &&
@@ -378,10 +378,7 @@ bool Discovery::isPeerAddress(const std::string& ip)
 {
     initializeNetworking();
     in_addr address{};
-    if (inet_pton(AF_INET, ip.c_str(), &address) != 1) return false;
-    const auto host = ntohl(address.s_addr);
-    const auto prefix = host >> 24;
-    return prefix > 0 && prefix < 224;
+    return detail::parsePeerAddress(ip, address);
 }
 
 std::string hostName()

@@ -30,6 +30,7 @@ set(plugin "${QT_SDK_DIR}/plugins/platforms/qwindows.dll")
 # Ship only the documented source-managed texts. Scratch notes and backup
 # files in these directories must not end up in a distribution.
 set(docs "${CMAKE_CURRENT_LIST_DIR}/../docs/PROJECT.md"
+         "${CMAKE_CURRENT_LIST_DIR}/../docs/USER_GUIDE.md"
          "${CMAKE_CURRENT_LIST_DIR}/../docs/PROTOCOL_V1.md")
 set(notices "")
 foreach(item IN ITEMS GCC-exception-3.1.txt GPL-3.0-only.txt LGPL-3.0-only.txt LLVM-MinGW.txt
@@ -73,6 +74,11 @@ if(EXISTS "${manifest}")
     list(APPEND files "${manifest}")
 endif()
 foreach(input IN LISTS files plugin notices docs)
+    # file(COPY) preserves symlinks, making an apparently complete archive
+    # depend on files on the build machine after unpacking it elsewhere.
+    if(IS_SYMLINK "${input}")
+        message(FATAL_ERROR "Use a regular package file instead of a symbolic link: ${input}")
+    endif()
     if(NOT EXISTS "${input}" OR IS_DIRECTORY "${input}")
         message(FATAL_ERROR "Missing package input: ${input}")
     endif()
@@ -86,54 +92,25 @@ set(stage "${BUILD_DIR}/.portable-${nonce}")
 if(EXISTS "${stage}" OR IS_SYMLINK "${stage}")
     message(FATAL_ERROR "Package staging path already exists")
 endif()
-file(MAKE_DIRECTORY "${stage}/platforms")
-file(COPY ${files} DESTINATION "${stage}")
-file(COPY ${docs} DESTINATION "${stage}/docs")
-file(COPY ${notices} DESTINATION "${stage}/licenses")
-file(COPY "${plugin}" DESTINATION "${stage}/platforms")
-
 if(NOT LSX_DEVELOPMENT_PACKAGE)
-    # Inspect imports of the executables, runtime libraries and the platform plugin.
-    # Never launch the packaged programs on the build machine.
     find_program(PE_OBJDUMP NAMES llvm-objdump x86_64-w64-mingw32-objdump objdump)
     if(NOT PE_OBJDUMP)
         message(FATAL_ERROR "Provide -DPE_OBJDUMP=... for Windows PE import verification")
     endif()
-    file(GLOB_RECURSE binaries "${stage}/*.exe" "${stage}/*.dll")
-    set(in_package "")
-    foreach(binary IN LISTS binaries)
-        get_filename_component(name "${binary}" NAME)
-        string(TOLOWER "${name}" name)
-        list(APPEND in_package "${name}")
-    endforeach()
-    set(windows_dlls advapi32 authz bcrypt bcryptprimitives cabinet cfgmgr32 comctl32 comdlg32
-        crypt32 d2d1 d3d9 d3d11 d3d12 d3dcompiler_47 dbghelp dnsapi dwmapi dwrite dxgi dxguid
-        gdi32 glu32 hid imm32 iphlpapi kernel32 kernelbase mpr msimg32 mscms msvcrt netapi32
-        ntdll ole32 oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi
-        shcore shell32 shlwapi user32 userenv ucrtbase usp10 uxtheme version winhttp
-        wininet winmm winspool wintrust wldap32 ws2_32 wtsapi32)
-    foreach(binary IN LISTS binaries)
-        execute_process(COMMAND "${PE_OBJDUMP}" -p "${binary}" RESULT_VARIABLE code OUTPUT_VARIABLE table)
-        if(NOT code EQUAL 0 OR NOT table MATCHES "DLL Name:")
-            message(FATAL_ERROR "Cannot verify PE imports: ${binary}")
-        endif()
-        string(TOLOWER "${table}" table)
-        string(REGEX MATCHALL "dll name:[ \t]*[^\r\n ]+" imports "${table}")
-        foreach(entry IN LISTS imports)
-            string(REGEX REPLACE "^dll name:[ \t]*" "" dll "${entry}")
-            string(REGEX REPLACE "[.]dll$" "" base "${dll}")
-            if(NOT dll IN_LIST in_package AND NOT base IN_LIST windows_dlls
-               AND NOT dll MATCHES "^(api-ms-|ext-ms-|winspool[.]drv$)")
-                message(FATAL_ERROR "Review missing Windows runtime: ${dll} (imported by ${binary})")
-            endif()
-        endforeach()
-    endforeach()
 endif()
-file(GLOB_RECURSE entries LIST_DIRECTORIES FALSE RELATIVE "${stage}" "${stage}/*")
-list(SORT entries)
-foreach(entry IN LISTS entries)
-    file(SHA256 "${stage}/${entry}" hash)
-    file(APPEND "${stage}/SHA256SUMS" "${hash}  ${entry}\n")
-endforeach()
-file(RENAME "${stage}" "${output}")
-message(STATUS "Windows portable directory: ${output}")
+
+# A failed COPY, SHA256 or FATAL_ERROR ends the current CMake script. Keep
+# the lock here and run staging in a child, so all these failures return to
+# one cleanup site. Never glob for, reuse, or purge another invocation's stage.
+file(MAKE_DIRECTORY "${stage}")
+execute_process(COMMAND "${CMAKE_COMMAND}"
+    "-Dstage=${stage}" "-Doutput=${output}"
+    "-Dfiles=${files}" "-Ddocs=${docs}" "-Dnotices=${notices}" "-Dplugin=${plugin}"
+    "-DLSX_DEVELOPMENT_PACKAGE=${LSX_DEVELOPMENT_PACKAGE}" "-DPE_OBJDUMP=${PE_OBJDUMP}"
+    -P "${CMAKE_CURRENT_LIST_DIR}/StageWindows.cmake" RESULT_VARIABLE status)
+if(NOT status STREQUAL "0")
+    if(IS_DIRECTORY "${stage}" AND NOT IS_SYMLINK "${stage}")
+        file(REMOVE_RECURSE "${stage}")
+    endif()
+    message(FATAL_ERROR "Windows package staging failed: ${status}")
+endif()

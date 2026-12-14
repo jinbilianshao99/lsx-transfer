@@ -271,6 +271,35 @@ LSX_TEST(Settings, RelativeToIniAndHome)
     }
 }
 
+#ifndef _WIN32
+LSX_TEST(Settings, FollowDirectoryAliasBeforeParent)
+{
+    Temporary t;
+    fs::create_directories(t.dir / "vol/sub");
+    fs::create_directory_symlink(t.dir / "vol/sub", t.dir / "shortcut");
+    const auto throughLink = t.dir / "shortcut/..";
+    for (const auto& prefix : {std::string("shortcut/.."), throughLink.u8string()}) {
+        t.write("[device]\nid=abc\n[transfer]\ndestination=" + prefix +
+                "/inbox\n[history]\ndb_path=" + prefix + "/nested/trace.db\n");
+        auto s = Settings::load(t.config);
+        s.device.name = "测试";
+        s.save(t.config);
+        auto current = Settings::load(t.config);
+        fs::create_directories(current.destination);
+        History history(current.history_path);
+        history.add(sampleRecord());
+        LSX_EXPECT_TRUE(fs::equivalent(current.destination, t.dir / "vol/inbox"));
+        LSX_EXPECT_TRUE(fs::equivalent(current.history_path, t.dir / "vol/nested/trace.db"));
+        LSX_EXPECT_TRUE(!fs::exists(t.dir / "inbox"));
+        LSX_EXPECT_TRUE(!fs::exists(t.dir / "nested"));
+    }
+    // A profile itself can be reached through the same directory alias.
+    auto profile = Settings::load(throughLink / "settings.ini");
+    LSX_EXPECT_TRUE(profile.device.device_id != "abc");
+    LSX_EXPECT_TRUE(fs::is_regular_file(t.dir / "vol/settings.ini"));
+}
+#endif
+
 LSX_TEST(Settings, RoundTripCommentCharacters)
 {
     Temporary t;
@@ -417,6 +446,71 @@ LSX_TEST(Settings, BooleanValidationBeforeLegacyMigration)
     LSX_EXPECT_TRUE(reopened.auto_accept && !reopened.transfer.encrypt);
 }
 
+LSX_TEST(Settings, RequireWholeNumbersBeforeMigrationOrMerge)
+{
+    Temporary t;
+    const auto invalid = [&](const char* section, const char* field, const char* value) {
+        t.write(std::string("[") + section + "]\n" + field + "=" + value + "\n");
+        const auto original = t.read();
+        expectError(field, [&] { Settings::load(t.config); });
+        LSX_EXPECT_EQ(t.read(), original);
+    };
+    invalid("device", "tcp_port", "45679x");
+    invalid("transfer", "chunk_size", "64KB");
+    invalid("transfer", "max_parallel", "3.5");
+    invalid("transfer", "max_parallel", "");
+    invalid("device", "tcp_port", "999999999999999999999");
+    // 保留 liblsx 0.8 原有的合法进制、行尾注释以及缺项默认值。
+    t.write("[device]\nid=device\ntcp_port=0x1234 ; hex\n[transfer]\nchunk_size=0100 # octal\n");
+    auto settings = Settings::load(t.config);
+    LSX_EXPECT_EQ(settings.device.tcp_port, 4660u);
+    LSX_EXPECT_EQ(settings.transfer.block_size, 64u);
+    LSX_EXPECT_EQ(settings.transfer.max_parallel, 3u);
+    settings.device.name = "另一台设备";
+    t.write("[device]\nid=device\ntcp_port=4660x\n");
+    const auto original = t.read();
+    expectError("tcp_port", [&] { settings.prepare(t.config); });
+    expectError("tcp_port", [&] { settings.save(t.config); });
+    LSX_EXPECT_EQ(t.read(), original);
+}
+
+LSX_TEST(Settings, ExplicitRepairPreservesConcurrentChanges)
+{
+    Temporary t;
+    const std::string broken = "[device]\nid=desk\n[security]\nshared_key_b64 = damaged\n";
+    const auto ours = randomBytes(32), other = randomBytes(32);
+    t.write(broken);
+    expectError("共享密钥", [&] {
+        Settings::importKey(t.config, [&] {
+            Settings::importKey(t.config, [&] { return other; });
+            return ours;
+        });
+    });
+    LSX_EXPECT_TRUE(Settings::load(t.config).transfer.key == other);
+    t.write(broken);
+    Settings::importKey(t.config, [&] {
+        t.write(broken + "[transfer]\nmax_parallel=5\n");
+        return ours;
+    });
+    const auto saved = Settings::load(t.config);
+    LSX_EXPECT_TRUE(saved.transfer.key == ours);
+    LSX_EXPECT_EQ(saved.transfer.max_parallel, 5u);
+
+    t.write(broken);
+    expectError("设备 ID", [&] {
+        Settings::importKey(t.config, [&] {
+            t.write("[device]\nid=changed\n[security]\nshared_key_b64 = damaged\n");
+            return ours;
+        });
+    });
+    LSX_EXPECT_TRUE(t.read().find("id=changed") != std::string::npos);
+    LSX_EXPECT_TRUE(t.read().find("damaged") != std::string::npos);
+    const auto ambiguous = broken + "shared_key_b64 = other\n";
+    t.write(ambiguous);
+    expectError("多个共享密钥", [&] { Settings::importKey(t.config, [&] { return ours; }); });
+    LSX_EXPECT_TRUE(t.read() == ambiguous);
+}
+
 LSX_TEST(Settings, NoopRetainsTextAndRefreshesSnapshot)
 {
     Temporary t;
@@ -436,4 +530,56 @@ LSX_TEST(Settings, NoopRetainsTextAndRefreshesSnapshot)
     settings.device.name = "最终名称";
     settings.save(t.config);
     LSX_EXPECT_EQ(Settings::load(t.config).device.name, "最终名称");
+}
+
+LSX_TEST(History, RetryAfterUnavailableDirectory)
+{
+    Temporary t;
+    t.write("not a directory");
+    auto history = History::lazy(t.config / "history.db");
+    const auto failed = sampleRecord();
+    bool rejected = false;
+    try { history->add(failed); }
+    catch (const std::exception&) { rejected = true; }
+    LSX_EXPECT_TRUE(rejected);
+    LSX_EXPECT_EQ(t.read(), "not a directory");
+
+    fs::rename(t.config, t.dir / "saved");
+    const auto recovered = sampleRecord();
+    history->add(recovered);
+    const auto rows = history->list();
+    LSX_EXPECT_EQ(rows.size(), 1u);
+    LSX_EXPECT_EQ(rows.front().id, recovered.id);
+}
+
+LSX_TEST(Settings, Utf8BomAtFileStartOnly)
+{
+    Temporary t;
+    const std::string bom = "\xef\xbb\xbf";
+    const auto name = bom + "桌面";
+    const auto original = bom + "[device]\r\nid=desk\r\nname=" + name + "\r\n[plugin]\r\ncustom=keep\r\n";
+    t.write(original);
+    auto s = Settings::load(t.config);
+    LSX_EXPECT_EQ(s.device.name, name);
+    s.save(t.config);
+    LSX_EXPECT_EQ(t.read(), original); // unchanged settings must not even change CRLF
+
+    s.auto_accept = true;
+    s.save(t.config);
+    const auto saved = t.read();
+    LSX_EXPECT_TRUE(saved.rfind(bom + "[device]", 0) == 0);
+    LSX_EXPECT_TRUE(saved.find("custom = keep") != std::string::npos);
+    LSX_EXPECT_EQ(Settings::load(t.config).device.name, name);
+    LSX_EXPECT_TRUE(Settings::load(t.config).auto_accept);
+
+    t.write(bom + "[device]\nname=新设备\n");
+    const auto migrated = Settings::load(t.config);
+    LSX_EXPECT_TRUE(!migrated.device.device_id.empty());
+    LSX_EXPECT_TRUE(t.read().rfind(bom, 0) == 0);
+    LSX_EXPECT_EQ(Settings::load(t.config).device.device_id, migrated.device.device_id);
+
+    const auto bad = bom + "[device]\ntcp_port=abc\n";
+    t.write(bad);
+    expectError("tcp_port", [&] { Settings::load(t.config); });
+    LSX_EXPECT_EQ(t.read(), bad);
 }

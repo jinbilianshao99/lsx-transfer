@@ -87,7 +87,7 @@ UdtSocket UdtSocket::connectTo(const DeviceInfo& peer, const std::atomic<bool>* 
     detail::checkIoCancellation(cancel);
     auto socket = create();
     auto address = endpoint(peer.tcp_port);
-    if (!peer.tcp_port || inet_pton(AF_INET, peer.ip.c_str(), &address.sin_addr) != 1)
+    if (!peer.tcp_port || !detail::parsePeerAddress(peer.ip, address.sin_addr))
         throw std::runtime_error("请输入有效的 IPv4 地址和端口");
     detail::checkIoCancellation(cancel);
     const auto deadline = Clock::now() + std::chrono::seconds(6);
@@ -108,8 +108,18 @@ UdtSocket UdtSocket::listener(std::uint16_t port, BindScope scope)
     auto socket = create();
     auto address = endpoint(port);
     if (scope == BindScope::Loopback) address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (UDT::bind(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == UDT::ERROR ||
-        UDT::listen(socket.handle_, 12) == UDT::ERROR)
+    if (UDT::bind(socket.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == UDT::ERROR)
+        throw udtError("无法绑定 HRUFT UDP 端口");
+
+    // UDT4 可能按端口复用尚未回收的通道，并不核对绑定地址。
+    // 先确认实际监听范围；不匹配时交给上层的监听重试机制。
+    sockaddr_in bound{};
+    int length = sizeof(bound);
+    if (UDT::getsockname(socket.handle_, reinterpret_cast<sockaddr*>(&bound), &length) == UDT::ERROR)
+        throw udtError("无法读取 HRUFT UDP 绑定地址");
+    if (length != sizeof(bound) || !detail::matchesListener(address, bound))
+        throw std::runtime_error("HRUFT UDP 实际绑定地址或端口与配置不一致");
+    if (UDT::listen(socket.handle_, 12) == UDT::ERROR)
         throw udtError("无法监听 HRUFT UDP 端口");
     return socket;
 }
@@ -154,7 +164,7 @@ void UdtSocket::writeUntil(const Bytes& bytes, const std::atomic<bool>* cancel,
 Bytes UdtSocket::read(std::size_t size, const std::atomic<bool>* cancel,
                       std::chrono::milliseconds timeout) const
 {
-    return readUntil(size, cancel, Clock::now() + timeout);
+    return readUntil(size, cancel, detail::readDeadline(timeout));
 }
 
 Bytes UdtSocket::readUntil(std::size_t size, const std::atomic<bool>* cancel,

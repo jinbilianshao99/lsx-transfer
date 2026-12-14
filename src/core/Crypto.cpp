@@ -3,7 +3,9 @@
 #include "Compress/Compress.h"
 #include "Crypto/Aes.h"
 #include "Crypto/Hash.h"
-#include "third_party/miniz/miniz_tinfl.h"
+// Use the same bit-buffer layout as miniz_tinfl.c, including on 64-bit builds.
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include "third_party/miniz/miniz.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -243,8 +245,15 @@ Bytes unpackChunk(const Chunk& chunk, const Bytes& key, bool requireEncryption)
             input += gzipHeader;
             size -= gzipHeader + gzipTrailer;
         }
-        const auto length = tinfl_decompress_mem_to_mem(expanded.data(), expanded.size(), input, size, 0);
-        if (length != expanded.size() ||
+        // v1 每块只有一条压缩流。高层接口只返回输出长度，无法发现多余成员。
+        tinfl_decompressor decoder;
+        tinfl_init(&decoder);
+        auto consumed = size;
+        auto produced = expanded.size();
+        const auto status = tinfl_decompress(&decoder, input, &consumed, expanded.data(),
+                                             expanded.data(), &produced,
+                                             TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        if (status != TINFL_STATUS_DONE || consumed != size || produced != expanded.size() ||
             (chunk.gzip && compress::crc32(expanded.data(), expanded.size()) != checksum))
             throw std::runtime_error("解压后的长度或校验和无效");
         return expanded;

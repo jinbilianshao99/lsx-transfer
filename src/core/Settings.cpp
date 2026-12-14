@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace lsx::transfer {
@@ -109,10 +110,22 @@ void checkText(const std::string& text, const char* field)
         throw std::runtime_error(std::string(field) + " 不能为空或包含换行、NUL");
 }
 
+// POSIX 必须由系统逐段解析：若 shortcut 指向 vol/sub，shortcut/.. 是 vol，
+// 不是 shortcut 所在的目录。和 --listen 保持一致，不提前解析不存在的末级目录。
+// Windows 的扩展长路径交给文件 API 前仍须消除 . 和 ..（见 ioPath）。
+fs::path anchoredPath(const fs::path& path)
+{
+#ifdef _WIN32
+    return fs::absolute(path).lexically_normal();
+#else
+    return fs::absolute(path);
+#endif
+}
+
 fs::path configLocation(const fs::path& path)
 {
     checkText(path.u8string(), "配置路径");
-    return fs::absolute(path).lexically_normal();
+    return anchoredPath(path);
 }
 
 fs::path resolve(const fs::path& path, const fs::path& directory, const char* field)
@@ -122,7 +135,7 @@ fs::path resolve(const fs::path& path, const fs::path& directory, const char* fi
     const auto expanded = expandedPath(value);
     if (expanded.has_root_name() && !expanded.is_absolute())
         throw std::runtime_error(std::string(field) + " 请提供完整的盘符路径");
-    return (directory / expanded).lexically_normal();
+    return anchoredPath(directory / expanded);
 }
 
 void checkNumbers(std::uint64_t port, std::uint64_t size, std::uint64_t parallel)
@@ -184,23 +197,44 @@ std::string getText(const ConfigStore& cfg, const std::string& section, const st
     throw std::runtime_error(section + "." + key + " 编码无效");
 }
 
-Settings readCurrent(const fs::path& path, ConfigStore& cfg)
+// 只识别文件头的 UTF-8 BOM。保留磁盘的编码习惯，不改动值中的 U+FEFF。
+constexpr char utf8Bom[] = "\xef\xbb\xbf";
+struct Ini {
+    ConfigStore values;
+    bool withBom = false;
+};
+
+Settings readCurrent(const fs::path& path, Ini& ini, std::string* keyImportText = nullptr)
 {
+    auto& cfg = ini.values;
     Settings s;
     const auto filePath = ioPath(path);
     if (fs::exists(filePath)) {
         std::ifstream file(filePath, std::ios::binary);
         if (!file) throw std::runtime_error("配置读取失败：" + path.u8string());
-        const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        ini.withBom = content.rfind(utf8Bom, 0) == 0;
+        if (ini.withBom) content.erase(0, sizeof(utf8Bom) - 1);
         auto loaded = cfg.loadFromString(content);
         if (loaded.isErr()) throw std::runtime_error("配置读取失败：" + loaded.error());
+        if (keyImportText) *keyImportText = std::move(content);
     }
 
     s.device.device_id = getText(cfg, "device", "id");
     s.device.name = getText(cfg, "device", "name", cfg.has("device", "name") ? std::string{} : hostName());
-    // 只有缺项时才采用默认值，不能把非法的数字当作缺项。
-    const auto number = [&](const char* section, const char* key, std::int64_t initial) {
-        return cfg.has(section, key) ? cfg.getInt(section, key, 0) : initial;
+    // liblsx 0.8 的 getInt 接受数字前缀。保留原有进制规则，但不能把
+    // “64KB”当成 64 字节，更不能在首次补全设备 ID 时把它悄悄写回。
+    const auto number = [&](const char* section, const char* key, std::int64_t initial) -> std::int64_t {
+        if (!cfg.has(section, key)) return initial;
+        const auto text = cfg.getString(section, key);
+        try {
+            std::size_t end = 0;
+            const auto value = std::stoll(text, &end, 0);
+            if (end == text.size()) return value;
+        } catch (const std::logic_error&) {
+            // std::stoll 对空值、无法转换和溢出抛出 invalid_argument 或 out_of_range。
+        }
+        throw std::runtime_error(std::string(section) + "." + key + " 必须为整数");
     };
     const auto port = number("device", "tcp_port", 45679);
     const auto size = number("transfer", "chunk_size", chunkSize);
@@ -228,7 +262,10 @@ Settings readCurrent(const fs::path& path, ConfigStore& cfg)
     s.transfer.transport = mode == "hruft" ? FileTransport::Hruft : FileTransport::Tcp;
     s.transfer.encrypt = boolean("security", "require_encryption", true);
     const auto key = cfg.getString("security", "shared_key_b64");
-    if (!key.empty()) s.transfer.key = keyFromBase64(key);
+    if (!key.empty() && !keyImportText) {
+        try { s.transfer.key = keyFromBase64(key); }
+        catch (const std::runtime_error&) { throw Settings::InvalidStoredKey(); }
+    }
     const auto directory = Settings::dataDirectory();
     s.destination = fs::u8path(getText(cfg, "transfer", "destination", (directory / "received").u8string()));
     s.history_path = fs::u8path(getText(cfg, "history", "db_path", (directory / "history.db").u8string()));
@@ -236,8 +273,9 @@ Settings readCurrent(const fs::path& path, ConfigStore& cfg)
     return s;
 }
 
-std::string serialize(const Settings& s, ConfigStore& cfg)
+std::string serialize(const Settings& s, Ini& ini)
 {
+    auto& cfg = ini.values;
     setText(cfg, "device", "id", s.device.device_id);
     setText(cfg, "device", "name", s.device.name);
     cfg.set("device", "tcp_port", static_cast<std::int64_t>(s.device.tcp_port));
@@ -250,7 +288,53 @@ std::string serialize(const Settings& s, ConfigStore& cfg)
     cfg.set("security", "require_encryption", s.transfer.encrypt);
     cfg.set("security", "shared_key_b64", keyToBase64(s.transfer.key));
     setText(cfg, "history", "db_path", s.history_path.u8string());
-    return cfg.toString();
+    auto content = cfg.toString();
+    if (ini.withBom) content.insert(0, utf8Bom);
+    return content;
+}
+
+// 仅替换已有的密钥值，不让 ConfigStore 重新排版用户的注释、CRLF 和未知节。
+// 原文已经过 ConfigStore 校验，候选文本还要再次交给同一解析器确认。
+std::string withImportedKey(std::string text, const Ini& ini, const std::string& encoded)
+{
+    const auto previous = ini.values.getString("security", "shared_key_b64");
+    const auto token = [](std::string_view part) {
+        while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front()))) part.remove_prefix(1);
+        while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) part.remove_suffix(1);
+        std::string lower(part);
+        for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return lower;
+    };
+    bool security = false;
+    std::size_t offset = std::string::npos;
+    for (std::size_t pos = 0; pos < text.size();) {
+        const auto end = text.find('\n', pos);
+        const auto line = std::string_view(text).substr(pos, end - pos);
+        const auto trimmed = token(line);
+        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+            security = token(std::string_view(trimmed).substr(1, trimmed.size() - 2)) == "security";
+        } else if (security) {
+            const auto eq = line.find('=');
+            if (eq != std::string::npos && token(line.substr(0, eq)) == "shared_key_b64") {
+                if (offset != std::string::npos)
+                    throw std::runtime_error("配置包含多个共享密钥字段，请先核对配置");
+                auto first = eq + 1;
+                while (first < line.size() && line[first] != '\r' &&
+                       std::isspace(static_cast<unsigned char>(line[first]))) ++first;
+                offset = pos + first;
+            }
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    if (offset == std::string::npos || text.compare(offset, previous.size(), previous) != 0)
+        throw std::runtime_error("无法确认共享密钥字段位置，请先核对配置");
+    text.replace(offset, previous.size(), encoded);
+    ConfigStore verify;
+    if (verify.loadFromString(text).isErr() || verify.getString("security", "shared_key_b64") != encoded)
+        throw std::runtime_error("无法验证导入后的共享密钥");
+    if (ini.withBom) text.insert(0, utf8Bom);
+    return text;
 }
 
 void replaceConfig(const fs::path& path, const std::string& content)
@@ -342,12 +426,12 @@ fs::path Settings::configPath()
 Settings Settings::load(const fs::path& path)
 {
     const auto file = configLocation(path);
-    ConfigStore cfg;
+    Ini cfg;
     auto s = readCurrent(file, cfg);
     if (s.device.device_id.empty()) {
         ConfigLock lock(file);
         // 首次创建和补全旧版 ID 都需要在锁内重读，另一进程可能已完成初始化。
-        ConfigStore latest;
+        Ini latest;
         s = readCurrent(file, latest);
         if (s.device.device_id.empty()) {
             s.device.device_id = randomId();
@@ -359,6 +443,38 @@ Settings Settings::load(const fs::path& path)
     return s;
 }
 
+void Settings::importKey(const fs::path& path, const std::function<Bytes()>& readKey)
+{
+    const auto file = configLocation(path);
+    const bool existed = fs::exists(ioPath(file));
+    Ini snapshot;
+    std::string text;
+    const auto before = readCurrent(file, snapshot, &text);
+    const auto requested = readKey(); // stdin may block; never wait while holding the lock
+    if (requested.size() != 32) throw std::runtime_error("共享密钥必须为 32 字节");
+    const auto encoded = keyToBase64(requested);
+
+    ConfigLock lock(file);
+    if (existed != fs::exists(ioPath(file)))
+        throw std::runtime_error("配置已被创建或删除，请先重新加载设置");
+    Ini latest;
+    auto current = readCurrent(file, latest, &text);
+    if (before.device.device_id != current.device.device_id)
+        throw std::runtime_error("设备 ID 已更换，请重新加载设置");
+    const auto old = snapshot.values.getString("security", "shared_key_b64");
+    const auto now = latest.values.getString("security", "shared_key_b64");
+    if (now == encoded) return;
+    if (now != old)
+        throw std::runtime_error("共享密钥已被其他实例修改，本次指定的密钥未保存，请核对后重试");
+    if (latest.values.has("security", "shared_key_b64")) {
+        replaceConfig(file, withImportedKey(std::move(text), latest, encoded));
+    } else {
+        if (current.device.device_id.empty()) current.device.device_id = randomId();
+        current.transfer.key = requested;
+        replaceConfig(file, serialize(current, latest));
+    }
+}
+
 Settings Settings::reconcile(const fs::path& path, bool commit) const
 {
     const auto file = configLocation(path);
@@ -366,7 +482,7 @@ Settings Settings::reconcile(const fs::path& path, bool commit) const
     normalize(next, file.parent_path());
     checkText(next.device.device_id, "设备 ID");
     ConfigLock lock(file);
-    ConfigStore cfg;
+    Ini cfg;
     const bool exists = fs::exists(ioPath(file));
     const bool tracked = source_ == file && baseline_;
     if (exists != tracked)

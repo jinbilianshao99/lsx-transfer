@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Transfer.h"
+#include <stdexcept>
 
 namespace lsx::transfer {
 
@@ -11,7 +12,12 @@ struct Settings {
 
     static std::filesystem::path dataDirectory();
     static std::filesystem::path configPath();
+    struct InvalidStoredKey : std::runtime_error {
+        InvalidStoredKey() : std::runtime_error("已保存的共享密钥格式无效，请用 --set-key 从标准输入重新导入") {}
+    };
     static Settings load(const std::filesystem::path& path);
+    // 只允许显式导入替换损坏的密钥。输入期间不持锁，写回前在锁内重读和核对。
+    static void importKey(const std::filesystem::path& path, const std::function<Bytes()>& readKey);
 
     // 预检、展开路径、合并其他进程的修改，但不写回。服务启动后再 save；
     // 若预检后磁盘又变动，save 报错而不是让服务和磁盘使用两份配置。

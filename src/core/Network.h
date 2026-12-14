@@ -11,7 +11,9 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <stdexcept>
+#include <string>
 
 namespace lsx::transfer {
 
@@ -34,9 +36,44 @@ inline void initializeNetworking()
 
 namespace detail {
 
+// 直连、探测和传输采用相同的 IPv4 目标规则。仅校验地址本身，不推断路由或子网。
+// inet_pton 只读取第一个 NUL 以前的部分，不接受只解析了前缀的 std::string。
+inline bool parsePeerAddress(const std::string& ip, in_addr& address)
+{
+    in_addr parsed{};
+    if (ip.find('\0') != std::string::npos || inet_pton(AF_INET, ip.c_str(), &parsed) != 1)
+        return false;
+    const auto prefix = ntohl(parsed.s_addr) >> 24;
+    if (prefix == 0 || prefix >= 224) return false;
+    address = parsed;
+    return true;
+}
+
+// 大正数超时只延长等待。先判断毫秒能否转换为时钟刻度，再检查相加，
+// 避免 milliseconds::max() 等长等待溢出为已经过去的时间点。
+inline std::chrono::steady_clock::time_point readDeadline(std::chrono::milliseconds timeout)
+{
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::milliseconds;
+    const auto now = Clock::now();
+    if (timeout <= Ms::zero()) return now;
+    constexpr auto last = (Clock::time_point::max)();
+    if (timeout > std::chrono::duration_cast<Ms>(last.time_since_epoch())) return last;
+    const auto wait = std::chrono::ceil<Clock::duration>(timeout);
+    return now > last - wait ? last : now + wait;
+}
+
 inline void checkIoCancellation(const std::atomic<bool>* cancel)
 {
     if (cancel && *cancel) throw std::runtime_error("传输已取消");
+}
+
+// 端口 0 允许系统分配实际端口；INADDR_ANY 则必须确实绑定所有接口。
+inline bool matchesListener(const sockaddr_in& requested, const sockaddr_in& bound)
+{
+    return requested.sin_family == AF_INET && bound.sin_family == AF_INET &&
+           requested.sin_addr.s_addr == bound.sin_addr.s_addr && bound.sin_port != 0 &&
+           (requested.sin_port == 0 || requested.sin_port == bound.sin_port);
 }
 
 // 失败可能只涉及队列中一条连接；仅监听描述符本身不可用时才让上层重建。

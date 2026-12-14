@@ -81,7 +81,9 @@ LSX_TEST(Protocol, V1WireBytes)
     // A UTF-8 name with 130 bytes needs a two-byte LEB128 length prefix.
     const std::string name = "文" + std::string(127, 'a');
     const Offer offer{std::string(64, '1'), {{name, 3, std::string(64, '2')}}, 3};
-    Bytes bytes{0x40};
+    Bytes bytes;
+    bytes.reserve(64 + 1 + 3 + name.size() + 8 + 64 + 8);
+    bytes.push_back(0x40);
     bytes.insert(bytes.end(), 64, '1');
     bytes.insert(bytes.end(), {1, 0x82, 0x01, 0xe6, 0x96, 0x87});
     bytes.insert(bytes.end(), 127, 'a');

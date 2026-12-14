@@ -56,5 +56,9 @@ else()
     if(NOT lsx_kind STREQUAL "STATIC_LIBRARY")
         message(FATAL_ERROR "lsx_static must be a static library")
     endif()
+    # liblsx 0.8 flattens every vendored include directory. In particular its
+    # other architectures' sqlite3.h would shadow the selected SYSTEM provider.
+    # Limit its public headers here, leaving its own private compile paths intact.
+    set_property(TARGET lsx_static PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${LIBLSX_ROOT}/Include")
     add_library(liblsx ALIAS lsx_static)
 endif()

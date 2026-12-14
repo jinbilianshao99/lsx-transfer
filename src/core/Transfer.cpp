@@ -2,6 +2,7 @@
 
 #include "core/Crypto.h"
 #include "core/Discovery.h"
+#include "core/DiagnosticDetail.h"
 #include "core/FilePath.h"
 #include "core/ReceiveLock.h"
 #include "core/TcpSocket.h"
@@ -32,19 +33,23 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t macSize = frameTagSize;
 constexpr auto frameTimeout = std::chrono::seconds(90);
 constexpr std::size_t maxWindow = 8;
-constexpr std::size_t nonceSize = 32;
-constexpr auto handshakeTimeout = std::chrono::seconds(5);
-
-class PeerRejected : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
+using detail::nonceSize;
+using detail::handshakeTimeout;
+using detail::PeerRejected;
 
 #ifdef LSX_TRANSFER_WITH_UDT
 using WireSocket = std::variant<TcpSocket, UdtSocket>;
 #else
 using WireSocket = std::variant<TcpSocket>;
 #endif
+
+// A normal anonymous probe ends after Challenge, before sending a single
+// byte of the authenticated identity frame. A partial frame is still an error.
+struct EndOfProbe {};
+
+struct MacMismatch : std::runtime_error {
+    MacMismatch() : std::runtime_error("认证失败，请核对共享密钥") {}
+};
 
 class Channel {
 public:
@@ -95,7 +100,7 @@ public:
         std::copy_n(frame.payload.end() - macSize, macSize, observed.begin());
         frame.payload.resize(frame.payload.size() - macSize);
         const auto expected = tag(receiveKey_, received_++, frame.type, frame.payload);
-        if (!verifyMac(expected, observed.data())) throw std::runtime_error("认证失败，请核对共享密钥");
+        if (!verifyMac(expected, observed.data())) throw MacMismatch();
         if (frame.type == MsgType::Error) throw PeerRejected(peerErrorText(frame.payload));
         return frame;
     }
@@ -139,7 +144,16 @@ private:
         const auto read = [&](std::size_t length) {
             return std::visit([&](const auto& socket) { return socket.readUntil(length, cancel_, deadline); }, socket_);
         };
-        if (!decodeHeader(read(frameHeaderSize), frame.type, size) || size > limit)
+        Bytes header;
+        try {
+            header = read(frameHeaderSize);
+        } catch (const detail::TcpError& error) {
+            if (error.fault == detail::TcpFault::Closed && limit == maxFrameSize &&
+                sent_ == 0 && received_ == 0)
+                throw EndOfProbe{};
+            throw;
+        }
+        if (!decodeHeader(header, frame.type, size) || size > limit)
             throw std::runtime_error("传输帧头无效");
         frame.payload = read(size);
         return frame;
@@ -236,6 +250,12 @@ void checkCancelled(const std::atomic<bool>* cancel)
     if (cancel && *cancel) throw std::runtime_error("传输已取消");
 }
 
+void checkDestination(const DeviceInfo& peer)
+{
+    if (!peer.tcp_port || !Discovery::isPeerAddress(peer.ip))
+        throw std::runtime_error("请输入有效的 IPv4 地址和端口");
+}
+
 void beginRecord(TransferRecord& record, const DeviceInfo& peer, const char* direction)
 {
     record.direction = direction;
@@ -307,8 +327,8 @@ struct SourceFile {
         throw std::runtime_error("无法读取源文件标识：" + path.u8string());
     }
 
-    explicit SourceFile(const fs::path& original)
-        : path(ioPath(original)), size(fs::file_size(path)),
+    explicit SourceFile(fs::path resolved)
+        : path(std::move(resolved)), size(fs::file_size(path)),
           modified(fs::last_write_time(path)), identity(identify(path)) {}
 
     // 大文件若持续增长，在读完整个文件之前就中止；避免每块都访问元数据。
@@ -339,7 +359,6 @@ public:
         if (fs::exists(fs::symlink_status(final_))) {
             if (!fs::is_directory(fs::symlink_status(final_)))
                 throw std::runtime_error("目标路径已被占用");
-            for (const auto& file : offer.files) verify(final_ / fs::u8path(file.rel_path), file);
             published_ = true;
             return;
         }
@@ -360,6 +379,7 @@ public:
             // 创建文件、读取元数据和空文件校验都可能没有 SHA 数据块回调。
             onVerify_();
             if (published_) {
+                checkPublishedPath(entry);
                 ack.offsets.push_back(entry.size);
                 continue;
             }
@@ -367,9 +387,9 @@ public:
             const auto status = fs::symlink_status(path);
             if (status.type() == fs::file_type::not_found) {
                 std::ofstream empty(path, std::ios::binary);
-                if (!empty) throw std::runtime_error("无法创建接收文件");
+                if (!empty) throw detail::ReceiveFileError("无法创建接收文件");
                 empty.close();
-                if (!empty) throw std::runtime_error("接收文件关闭失败");
+                if (!empty) throw detail::ReceiveFileError("接收文件关闭失败");
                 ack.offsets.push_back(0);
                 continue;
             }
@@ -396,7 +416,7 @@ public:
             if (offset == entry.size) continue;
             const auto path = stage_ / fs::u8path(entry.rel_path);
             std::ofstream output(path, std::ios::binary | std::ios::app);
-            if (!output) throw std::runtime_error("无法打开接收文件");
+            if (!output) throw detail::ReceiveFileError("无法打开接收文件");
             while (offset < entry.size) {
                 Chunk chunk;
                 if (!decode(channel.expect(MsgType::DataChunk).payload, chunk) ||
@@ -408,8 +428,10 @@ public:
                 output.flush();
                 if (!output) {
                     output.close();
-                    fs::resize_file(path, offset);
-                    throw std::runtime_error("接收文件写入失败");
+                    std::error_code ec;
+                    fs::resize_file(path, offset, ec);
+                    if (ec) throw detail::ReceiveFileError("接收文件写入失败，无法恢复已确认长度");
+                    throw detail::ReceiveFileError("接收文件写入失败");
                 }
                 offset += raw.size();
                 processed += raw.size();
@@ -417,13 +439,24 @@ public:
                 if (callbacks.progress) callbacks.progress(record, processed);
             }
             output.close();
-            if (!output) throw std::runtime_error("接收文件关闭失败");
+            if (!output) throw detail::ReceiveFileError("接收文件关闭失败");
         }
     }
 
     void publish()
     {
-        if (published_) return;
+        if (published_) {
+            // 偏移应答不是交付证明。已有文件可能在握手或进度回调期间被编辑；
+            // 把完整摘要校验放到收到 Complete 后，只读核对，不截断用户文件。
+            if (!fs::is_directory(fs::symlink_status(final_)))
+                throw detail::PublishedConflict();
+            for (const auto& entry : offer_.files) {
+                onVerify_();
+                if (sha256File(checkPublishedPath(entry), onVerify_) != entry.sha256)
+                    throw detail::PublishedConflict();
+            }
+            return;
+        }
         for (const auto& entry : offer_.files) {
             onVerify_();
             auto path = stage_ / fs::u8path(entry.rel_path);
@@ -456,12 +489,13 @@ private:
             throw std::runtime_error("接收文件路径无效");
     }
 
-    void verify(const fs::path& path, const FileEntry& entry) const
+    fs::path checkPublishedPath(const FileEntry& entry) const
     {
-        onVerify_();
-        checkRegular(path);
-        if (fs::file_size(path) != entry.size || sha256File(path, onVerify_) != entry.sha256)
-            throw std::runtime_error("同名目标文件已存在且内容不同");
+        const auto path = final_ / fs::u8path(entry.rel_path);
+        if (!fs::is_regular_file(fs::symlink_status(path)) || fs::hard_link_count(path) != 1 ||
+            fs::file_size(path) != entry.size)
+            throw detail::PublishedConflict();
+        return path;
     }
 
     static fs::path lockPath(const fs::path& root, const std::string& id)
@@ -506,23 +540,48 @@ struct TransferManager::Impl {
         return result;
     }
 
+    void notifyAuthFailure()
+    {
+        {
+            std::lock_guard<std::mutex> guard(authMutex);
+            const auto now = Clock::now();
+            if (now < nextNotice) return;
+            nextNotice = now + std::chrono::seconds(15);
+        }
+        // No reply to the remote, no peer identity in this local notification.
+        if (!callbacks.authFailure) {
+            std::fputs("拒绝传输连接：认证失败，请核对共享密钥\n", stderr);
+            return;
+        }
+        try {
+            callbacks.authFailure({false, "auth", "auth_failed", "接收端未通过身份帧的认证校验",
+                "请双方私下核对共享密钥和版本。密钥不同或报文异常均可能导致认证失败。"});
+        } catch (...) {
+            std::fputs("认证提示回调失败\n", stderr);
+        }
+    }
+
     void receive(WireSocket socket, DeviceInfo peer)
     {
         std::unique_ptr<Channel> channel;
         TransferRecord record;
         bool authenticated = false;
         bool committed = false;
+        detail::FailureContext context{"handshake", !std::holds_alternative<TcpSocket>(socket)};
         try {
             beginRecord(record, peer, "recv");
             channel = std::make_unique<Channel>(std::move(socket), options.key, false, &stop);
+            context.stage = "auth";
             DeviceInfo remote;
             if (!decode(channel->expect(MsgType::Hello).payload, remote))
                 throw std::runtime_error("对端身份无效");
             authenticated = true;
-            peer.device_id = remote.device_id;
-            peer.name = remote.name;
-            record.peer_name = remote.name;
+            // 监听端口来自认证身份，IP 则始终取自实际连接。
+            remote.ip = std::move(peer.ip);
+            peer = std::move(remote);
+            record.peer_name = peer.name;
             channel->send(MsgType::Hello, encode(identity()));
+            context.stage = "offer";
             const auto request = channel->read();
             ReceiveRequest pending;
             pending.peer = peer;
@@ -542,6 +601,7 @@ struct TransferManager::Impl {
                 if (!callbacks.clipboard || !callbacks.accept || !callbacks.accept(pending))
                     throw std::runtime_error("接收方拒绝剪贴板");
                 checkCancelled(&stop);
+                context.stage = "transfer";
                 Bytes raw;
                 if (!request.payload.empty()) raw = unpackChunk(chunk, channel->chunk_key, options.encrypt);
                 callbacks.clipboard(peer, std::string(raw.begin(), raw.end()));
@@ -557,6 +617,7 @@ struct TransferManager::Impl {
                 if (!callbacks.accept || !callbacks.accept(pending))
                     throw std::runtime_error("接收方拒绝文件");
                 checkCancelled(&stop);
+                context.stage = "storage";
                 fs::create_directories(destination);
                 auto nextUpdate = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 IncomingFiles files(destination, pending.offer, [&] {
@@ -569,21 +630,35 @@ struct TransferManager::Impl {
                 });
                 const auto ack = files.offsets();
                 record.status = "partial";
+                context.stage = "transfer";
                 channel->send(MsgType::OfferAck, encode(ack));
                 files.receive(*channel, ack, options.encrypt, record, callbacks);
+                context.stage = "commit";
                 channel->expectComplete();
                 files.publish();
             }
             // 先记录本地提交，再发送完成通知；通知失败不能改称交付失败。
+            context.stage = "commit";
             committed = true;
             channel->send(MsgType::Complete);
             record.status = "ok";
+        } catch (const EndOfProbe&) {
+            return;
         } catch (...) {
             if (committed) record.status = "committed_unconfirmed";
             try {
                 throw;
             } catch (const std::exception& error) {
                 record.error = error.what();
+                // No stage is open on a read-only comparison with a published
+                // batch. A mismatch cannot be resumed by sending more data.
+                if (!committed && dynamic_cast<const detail::PublishedConflict*>(&error))
+                    record.status = "failed";
+                if (authenticated) record.diagnostic = context.describe(record, error);
+                else if (dynamic_cast<const MacMismatch*>(&error)) {
+                    if (!stop) notifyAuthFailure();
+                    return;
+                }
             } catch (...) {
                 record.error = "接收处理发生未知异常";
             }
@@ -614,14 +689,23 @@ struct TransferManager::Impl {
         return TcpSocket::connectTo(peer, cancel);
     }
 
-    Channel open(const DeviceInfo& peer, FileTransport transport, const std::atomic<bool>* cancel) const
+    Channel open(const DeviceInfo& peer, FileTransport transport, const std::atomic<bool>* cancel,
+                 TransferRecord& record, detail::FailureContext& context) const
     {
-        Channel channel(connect(peer, transport, cancel), options.key, true, cancel);
+        context.stage = "connect";
+        auto socket = connect(peer, transport, cancel);
+        context.stage = "handshake";
+        Channel channel(std::move(socket), options.key, true, cancel);
+        context.stage = "auth";
         channel.send(MsgType::Hello, encode(identity()));
         DeviceInfo remote;
         if (!decode(channel.expect(MsgType::Hello).payload, remote) ||
             (!peer.device_id.empty() && remote.device_id != peer.device_id))
             throw std::runtime_error("对端身份与所选设备不匹配");
+        // 直连时界面和 CLI 的目标名称仅是占位符。通过身份核对后，历史记录
+        // 使用握手名称；IP 仍是本次实际连接的地址，不采信公告中的地址。
+        record.peer_name = std::move(remote.name);
+        context.stage = "offer";
         return channel;
     }
 
@@ -629,7 +713,38 @@ struct TransferManager::Impl {
     {
         std::lock_guard<std::mutex> lock(errorMutex);
         failure = std::move(error);
+        if (!failure) weakError.clear();
     }
+
+#ifdef LSX_TRANSFER_WITH_UDT
+    // UDP 失败并不代表 TCP 监听中止。每次降级只打印一次，同时保留最新原因供界面查询。
+    void weakUnavailable(const std::exception& error)
+    {
+        bool first;
+        {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            first = weakError.empty();
+            weakError = error.what();
+            weakReady = false;
+        }
+        if (first)
+            std::fprintf(stderr, "HRUFT 暂不可用，将自动重试；仍可使用 TCP：%s\n", error.what());
+    }
+
+    UdtSocket openWeakListener()
+    {
+        try {
+            auto socket = UdtSocket::listener(boundPort, bindScope());
+            std::lock_guard<std::mutex> lock(errorMutex);
+            weakError.clear();
+            weakReady = true;
+            return socket;
+        } catch (const std::exception& error) {
+            weakUnavailable(error);
+            return {};
+        }
+    }
+#endif
 
     void stopAndWait()
     {
@@ -649,22 +764,26 @@ struct TransferManager::Impl {
         try {
             workers.reserve(options.max_parallel);
 #ifdef LSX_TRANSFER_WITH_UDT
-            // UDT4 关闭后会短时保留 UDP 端口，恢复成功后重置连续失败预算。
-            auto retryAt = Clock::now() + std::chrono::seconds(1);
-            constexpr unsigned retryLimit = 6;
-            unsigned retries = boundPort == Discovery::kDiscoveryPort ? 0 : retryLimit;
+            // UDT4 关闭后会短时保留端口。先按原节奏重试六次，之后按 2、4、4… 秒
+            // 持续尝试。仅在接收循环检查时钟，不阻塞 TCP、在途任务或停机回收。
+            const bool allowWeak = boundPort != Discovery::kDiscoveryPort;
+            auto earliest = Clock::now() + std::chrono::seconds(1);
+            auto retryAt = earliest;
+            constexpr std::array<unsigned, 8> delays{1, 1, 1, 1, 1, 1, 2, 4};
+            std::size_t step = 0;
             bool preferWeak = false;
 #endif
             while (!stop) {
 #ifdef LSX_TRANSFER_WITH_UDT
-                if (!weak && retries > 0 && Clock::now() >= retryAt) {
-                    try {
-                        weak = UdtSocket::listener(boundPort, bindScope());
-                        weakReady = true;
-                        retries = retryLimit;
-                    } catch (const std::exception& error) {
-                        retryAt = Clock::now() + std::chrono::seconds(1);
-                        if (--retries == 0) std::fprintf(stderr, "%s\n", error.what());
+                if (!weak && allowWeak && Clock::now() >= earliest &&
+                    (retryRequested || Clock::now() >= retryAt)) {
+                    retryRequested = false;
+                    weak = openWeakListener();
+                    if (!weak) {
+                        if (step + 1 < delays.size()) ++step;
+                        const auto now = Clock::now();
+                        earliest = now + std::chrono::seconds(1);
+                        retryAt = now + std::chrono::seconds(delays[step]);
                     }
                 }
 #endif
@@ -689,10 +808,10 @@ struct TransferManager::Impl {
                         auto client = weak.acceptOne(peer);
                         if (client) connection.emplace(std::move(client));
                     } catch (const std::exception& error) {
-                        weakReady = false;
+                        weakUnavailable(error);
                         weak = UdtSocket{};
-                        retryAt = Clock::now() + std::chrono::seconds(1);
-                        std::fprintf(stderr, "%s\n", error.what());
+                        step = 0;
+                        retryAt = earliest = Clock::now() + std::chrono::seconds(1);
                     }
                 };
                 if (preferWeak) tryWeak();
@@ -755,7 +874,10 @@ struct TransferManager::Impl {
     std::atomic<bool> stop{true};
     std::atomic<unsigned> activeConnections{0};
     std::atomic<bool> running{false}, weakReady{false};
-    std::mutex lifecycle, errorMutex;
+    std::atomic<bool> retryRequested{false};
+    std::string weakError;
+    std::mutex lifecycle, errorMutex, authMutex;
+    Clock::time_point nextNotice = (Clock::time_point::min)();
     std::exception_ptr failure;
     std::thread listener;
     inline static thread_local Impl* workerOwner = nullptr;
@@ -774,7 +896,10 @@ void TransferManager::listen(const fs::path& destination, bool delayCreate)
     impl_->stopAndWait();
     impl_->setFailure(nullptr);
     try {
+        if (destination.empty()) throw std::runtime_error("接收目录不能为空");
         impl_->destination = ioPath(destination);
+        if (impl_->destination.is_relative())
+            impl_->destination = fs::absolute(impl_->destination); // 延迟创建也须固定监听时的目录。
         auto socket = TcpSocket::listener(impl_->boundPort, impl_->bindScope());
         impl_->boundPort = socket.localPort();
         checkWireIdentity(impl_->identity());
@@ -784,14 +909,8 @@ void TransferManager::listen(const fs::path& destination, bool delayCreate)
         impl_->stop = false;
 #ifdef LSX_TRANSFER_WITH_UDT
         UdtSocket weak;
-        if (impl_->boundPort != Discovery::kDiscoveryPort) {
-            try {
-                weak = UdtSocket::listener(impl_->boundPort, impl_->bindScope());
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "%s\n", error.what());
-            }
-        }
-        impl_->weakReady = static_cast<bool>(weak);
+        impl_->retryRequested = false;
+        if (impl_->boundPort != Discovery::kDiscoveryPort) weak = impl_->openWeakListener();
         impl_->running = true;
         impl_->listener = std::thread(&Impl::serve, impl_.get(), std::move(socket), std::move(weak));
 #else
@@ -837,6 +956,18 @@ bool TransferManager::receiving() const { return impl_->activeConnections != 0; 
 bool TransferManager::listening() const { return impl_->running && !impl_->stop; }
 bool TransferManager::weakListening() const { return listening() && impl_->weakReady; }
 
+std::string TransferManager::weakListenerError() const
+{
+    std::lock_guard<std::mutex> lock(impl_->errorMutex);
+    return listening() && !impl_->weakReady ? impl_->weakError : std::string{};
+}
+
+void TransferManager::retryWeakListener() noexcept
+{
+    if (hruftAvailable() && listening() && !impl_->weakReady && port() != Discovery::kDiscoveryPort)
+        impl_->retryRequested = true;
+}
+
 void checkFileSelection(const std::vector<fs::path>& paths)
 {
     (void)prepareSelection(paths);
@@ -855,21 +986,41 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
                                           const std::atomic<bool>* cancel) const
 {
     TransferRecord record;
+    detail::FailureContext context{"prepare", impl_->options.transport == FileTransport::Hruft};
     try {
         beginRecord(record, peer, "send");
+        record.target_port = peer.tcp_port;
+        record.transport = impl_->options.transport;
         record.file_count = paths.size();
         if (!paths.empty()) record.display_name = paths.front().filename().u8string();
         checkCancelled(cancel);
         checkWireIdentity(impl_->identity());
+        if (impl_->options.transport == FileTransport::Hruft) {
+            if (!hruftAvailable())
+                throw std::runtime_error("当前版本未包含 HRUFT 弱网传输");
+            if (peer.tcp_port == Discovery::kDiscoveryPort)
+                throw std::runtime_error("UDP 45678 用于设备发现，请改用 TCP 或指定其他传输端口");
+        }
         auto offer = prepareSelection(paths);
+        context.stage = "target";
+        checkDestination(peer);
+        context.stage = "prepare";
+        fs::path sourceBase;
         std::vector<SourceFile> sources;
         sources.reserve(paths.size());
         for (std::size_t i = 0; i < paths.size(); ++i) {
             const auto& original = paths[i];
             checkCancelled(cancel);
-            if (!fs::is_regular_file(ioPath(original)))
+            // 同一批次共用首次解析的工作目录；后续回调即使改变进程目录，
+            // 也不会重新解释相对路径。保留 .. 和符号链接的操作系统语义。
+            auto resolved = ioPath(original);
+            if (resolved.is_relative()) {
+                if (sourceBase.empty()) sourceBase = fs::current_path();
+                resolved = sourceBase / resolved;
+            }
+            if (!fs::is_regular_file(resolved))
                 throw std::runtime_error("只能发送普通文件：" + original.u8string());
-            const auto& source = sources.emplace_back(original);
+            const auto& source = sources.emplace_back(std::move(resolved));
             if (source.size > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
                               offer.total_bytes) throw std::runtime_error("文件过大");
             offer.total_bytes += source.size;
@@ -888,7 +1039,7 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
         validateFileData(offer);
         offer.transfer_id = digestId(offer, impl_->self.device_id);
         applyOffer(record, offer);
-        auto channel = impl_->open(peer, impl_->options.transport, cancel);
+        auto channel = impl_->open(peer, impl_->options.transport, cancel, record, context);
         channel.send(MsgType::Offer, encode(offer));
         OfferAck ack;
         if (!decode(channel.expect(MsgType::OfferAck).payload, ack) || ack.offsets.size() != paths.size())
@@ -898,8 +1049,18 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
             if (ack.offsets[i] > offer.files[i].size) throw std::runtime_error("断点位置超出文件大小");
             processed += ack.offsets[i];
         }
+        context.stage = "transfer";
         record.status = "partial";
-        if (impl_->callbacks.progress) impl_->callbacks.progress(record, processed);
+        const auto progress = [&] {
+            if (impl_->callbacks.progress) impl_->callbacks.progress(record, processed);
+            checkCancelled(cancel); // 回调中的取消先于下一次源文件访问。
+        };
+        progress();
+        // V1 has no encryption-policy negotiation. When sending plaintext,
+        // wait for the authenticated ACK (or refusal) on the first actual
+        // block before pipelining more. Empty and fully resumed files do not
+        // count. Encrypted sends and all later windows keep their usual depth.
+        bool waitForPolicy = !impl_->options.encrypt;
         Bytes raw; // 复用本次发送的读取缓冲，短块只改变有效长度。
         for (std::size_t i = 0; i < paths.size(); ++i) {
             const auto& entry = offer.files[i];
@@ -916,7 +1077,8 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
                 std::array<std::uint64_t, maxWindow> offsets{};
                 std::size_t count = 0;
                 auto next = offset;
-                while (count < chunksPerWindow && next < entry.size) {
+                const auto window = waitForPolicy ? 1u : chunksPerWindow;
+                while (count < window && next < entry.size) {
                     checkCancelled(cancel);
                     sources[i].checkPeriodically(nextCheck);
                     raw.resize(static_cast<std::size_t>(std::min<std::uint64_t>(
@@ -937,9 +1099,10 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
                     if (!decode(channel.expect(MsgType::ChunkAck).payload, confirmation) ||
                         confirmation.next != offsets[j])
                         throw std::runtime_error("数据块应答位置不匹配");
+                    waitForPolicy = false;
                     processed += confirmation.next - offset;
                     offset = confirmation.next;
-                    if (impl_->callbacks.progress) impl_->callbacks.progress(record, processed);
+                    progress();
                 }
             }
             sources[i].check();
@@ -948,10 +1111,12 @@ TransferRecord TransferManager::sendFiles(const DeviceInfo& peer, const std::vec
             checkCancelled(cancel);
             source.check(); // 包括空文件、已续传完毕以及在发送后续文件时被更改的源文件
         }
+        context.stage = "commit";
         channel.send(MsgType::Complete);
         awaitCommit(channel, record);
     } catch (const std::exception& error) {
         record.error = error.what();
+        record.diagnostic = context.describe(record, error);
     } catch (...) {
         record.error = "文件发送处理发生未知异常";
     }
@@ -964,14 +1129,20 @@ TransferRecord TransferManager::sendClipboard(const DeviceInfo& peer, const std:
                                               const std::atomic<bool>* cancel) const
 {
     TransferRecord record;
+    detail::FailureContext context;
     try {
         beginRecord(record, peer, "send");
+        record.target_port = peer.tcp_port;
+        record.transport = FileTransport::Tcp;
         record.clipboard = true;
         record.total_bytes = text.size();
         checkCancelled(cancel);
         checkWireIdentity(impl_->identity());
         if (text.size() > chunkSize) throw std::runtime_error("剪贴板文本超过 256 KiB");
-        auto channel = impl_->open(peer, FileTransport::Tcp, cancel);
+        context.stage = "target";
+        checkDestination(peer);
+        context.stage = "prepare";
+        auto channel = impl_->open(peer, FileTransport::Tcp, cancel, record, context);
         Bytes payload;
         if (!text.empty()) {
             Chunk chunk;
@@ -989,6 +1160,7 @@ TransferRecord TransferManager::sendClipboard(const DeviceInfo& peer, const std:
         }
     } catch (const std::exception& error) {
         record.error = error.what();
+        record.diagnostic = context.describe(record, error);
     } catch (...) {
         record.error = "剪贴板发送处理发生未知异常";
     }

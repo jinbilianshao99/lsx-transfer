@@ -21,6 +21,7 @@ class QAction;
 class QSystemTrayIcon;
 class QFrame;
 class QLabel;
+class QPushButton;
 
 // Tests can use an isolated profile, synthetic peer list and in-memory clipboard.
 struct DesktopServices {
@@ -55,11 +56,15 @@ private:
     void stopServices();
     void editSettings();
     void addDirectPeer();
+    void verifyPeerIdentity();
     void showLocalAddresses();
     void setDragActive(bool active);
     void chooseFiles();
     bool sendFiles(const QStringList& paths, const lsx::transfer::DeviceInfo& target);
     void sendClipboard();
+    void testConnection();
+    void showFailure(const QString& report, const lsx::transfer::Diagnostic& result);
+    void showTransferDiagnosis(const QString& report);
     bool enqueue(std::function<void(const lsx::transfer::TransferManager&)> work);
     void reapOutgoing();
     bool sameTarget(const lsx::transfer::DeviceInfo& target,
@@ -93,6 +98,8 @@ private:
     QLabel* hostCaption_ = nullptr;
     QLabel* deviceCount_ = nullptr;
     QLabel* emptyDevices_ = nullptr;
+    QPushButton* verifyPeer_ = nullptr;
+    QPushButton* removeDirect_ = nullptr;
     QLabel* peerTitle_ = nullptr;
     QLabel* peerAddress_ = nullptr;
     QLabel* modeLabel_ = nullptr;
@@ -101,5 +108,11 @@ private:
     QFrame* peerCard_ = nullptr;
     QAction* filesAction_ = nullptr;
     QAction* clipboardAction_ = nullptr;
+    QAction* checkAction_ = nullptr;
+    std::shared_ptr<std::atomic<bool>> cancelCheck_;
+    std::future<lsx::transfer::Diagnostic> checkResult_;
+    QLabel* failureSummary_ = nullptr;
+    QPushButton* failureDetails_ = nullptr;
+    QString lastFailure_;
     std::shared_ptr<std::atomic<bool>> serviceToken_;
 };

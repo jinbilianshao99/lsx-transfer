@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(lsx-transfer VERSION 1.2.0 LANGUAGES C CXX)
+project(lsx-transfer VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,7 +18,7 @@ endif()
 option(ENABLE_HRUFT "Enable HRUFT-style UDT4 file transport" ${default_hruft})
 option(LSX_RELEASE_CHECKS "Require a complete pinned distribution build" OFF)
 option(LSX_ENABLE_LAN_TEST "Run a real two-process LAN discovery test (isolated network only)" OFF)
-include(CTest)
+include(cmake/BuildOptions.cmake)
 include(cmake/LiblsxConfig.cmake)
 
 find_package(Threads REQUIRED)
@@ -41,7 +41,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 target_sources(lsx_transfer_core PRIVATE src/core/Protocol.cpp src/core/Discovery.cpp src/core/TcpSocket.cpp
-    src/core/Crypto.cpp src/core/Transfer.cpp src/core/Settings.cpp src/core/History.cpp)
+    src/core/Crypto.cpp src/core/Transfer.cpp src/core/Diagnostics.cpp src/core/Settings.cpp src/core/History.cpp)
 if(ENABLE_HRUFT)
     if(NOT EXISTS "${UDT_ROOT}/src/udt.h")
         message(FATAL_ERROR "Set UDT_ROOT to the UDT4 source tree used by HRUFT")
@@ -91,6 +91,8 @@ if(BUILD_TESTING)
         add_test(NAME cli_selftest COMMAND lsx-transfer-cli --selftest)
         set_tests_properties(cli_selftest PROPERTIES TIMEOUT 30)
         add_test(NAME build_contract COMMAND "${CMAKE_COMMAND}" "-DTEST_BINARY=$<TARGET_FILE:lsx-transfer-tests>"
+            "-DTEST_GENERATOR=${CMAKE_GENERATOR}" "-DTEST_CC=${CMAKE_C_COMPILER}"
+            "-DTEST_CXX=${CMAKE_CXX_COMPILER}" "-DTEST_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_contract.cmake")
         if(LSX_RELEASE_CHECKS OR LSX_ENABLE_LAN_TEST)
             find_package(Python3 REQUIRED COMPONENTS Interpreter)

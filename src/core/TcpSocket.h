@@ -14,6 +14,17 @@
 
 namespace lsx::transfer {
 
+namespace detail {
+// The OS code must be read before cleanup or formatting. Do not infer refusal
+// or a missing route from a timeout, a reset, or an arbitrary peer message.
+enum class TcpFault { Refused, Unreachable, Timeout, Closed, Other };
+TcpFault classifyConnectError(int error);
+struct TcpError : std::runtime_error {
+    TcpFault fault;
+    TcpError(TcpFault value, const char* text) : std::runtime_error(text), fault(value) {}
+};
+} // namespace detail
+
 class TcpSocket {
 public:
 #ifdef _WIN32

@@ -16,6 +16,7 @@ import time
 
 if sys.platform.startswith("linux"):
     import fcntl
+    import termios
 
 
 def require(condition, message):
@@ -48,6 +49,35 @@ def test(executable, root):
         for secret in (str(root).encode(), b"127.0.0.1", *private):
             require(not secret or secret not in result.stdout + result.stderr, "private data in output")
 
+    def check_probe(result, status, stage, code, *private):
+        require(result.stdout.endswith(b"\n") and len(result.stdout.splitlines()) == 1,
+                "expected one connection-result JSON line")
+        actual = json.loads(result.stdout.decode("utf-8"))
+        require(set(actual) == {"version", "kind", "ok", "status", "stage", "code", "message", "hint"}
+                and type(actual["version"]) is int and actual["version"] == 1
+                and actual["kind"] == "connection" and actual["ok"] is (status == "ok")
+                and actual["status"] == status and actual["stage"] == stage and actual["code"] == code
+                and all(isinstance(actual[k], str) and actual[k] for k in ("message", "hint")),
+                "unexpected connection diagnostic")
+        for secret in (str(root).encode(), b"127.0.0.1", *private):
+            require(secret not in result.stdout + result.stderr, "private data in connection diagnostic")
+        return actual
+
+    for args in ((), ("private-address", "1234"), ("127.0.0.1", "0"), ("127.0.0.1", "65536"),
+                 ("127.0.0.1", "1234", "--json"), ("127.0.0.1", "1234", "private-address")):
+        check_probe(run("--test-connection", *args, "--json", expect=2),
+                    "invalid_arguments", "target", "invalid_endpoint", b"private-address")
+    # Keep the port reserved, but never listen. No system service is contacted.
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        closed = str(unused.getsockname()[1])
+        check_probe(run("--json", "--test-connection", "127.0.0.1", closed, expect=1),
+                    "failed", "connect", "refused")
+        human = run("--test-connection", "127.0.0.1", closed, expect=1)
+        require(b"[connect/refused]" in human.stdout and "提示".encode() in human.stdout,
+                "missing user-facing connection failure advice")
+    require(not any(root.iterdir()), "standalone connection test touched profile or history")
+
     for args in (("--version", "extra"), ("--help", "-v"), ("--selftest", "extra"),
                  ("--listen", "--unknown"), ("--listen", "--accept", "--accept"),
                  ("--listen", "a", "b"), ("--set-key", "extra"), ("--generate-key", "extra"),
@@ -72,11 +102,14 @@ def test(executable, root):
     require(b"65535" in bad_port.stderr and b"--json" not in bad_port.stderr, "misleading port diagnostic")
     require(not (root / "client.ini").exists(), "invalid command touched settings")
     usage = run("--help").stdout
-    require(b"--loopback-only" in usage and b"--json" in usage, "missing help option")
+    require(b"--loopback-only" in usage and b"--json" in usage
+            and b"--test-connection IP PORT" in usage, "missing help option")
     require(run("--version").stdout.startswith(b"lsx-transfer "), "version")
     require(b"Self-test OK" in run("--selftest").stdout, "selftest")
-    check_json(run("--clipboard", "127.0.0.1", "1234", "--json", expect=1),
-               "clipboard", "preflight_error", 0, None)
+    unpaired = run("--clipboard", "127.0.0.1", "1234", "--json", expect=1)
+    check_json(unpaired, "clipboard", "preflight_error", 0, None)
+    require(b"[prepare/missing_key]" in unpaired.stderr and b"--set-key" in unpaired.stderr,
+            "missing preflight advice")
     require(not any(root.rglob("*.db")), "unpaired send must not create history")
     require(not run("--history").stdout, "unpaired history command")
     if Path("/dev/full").exists():
@@ -94,6 +127,81 @@ def test(executable, root):
         require(key not in result.stdout + result.stderr and client.read_bytes() == saved,
                 "invalid key leaked or changed credentials")
     require(not run("--history").stdout, "expected isolated empty history")
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        closed = str(unused.getsockname()[1])
+        result = run("--clipboard", "127.0.0.1", closed, "--json", data=b"private", expect=1)
+        check_json(result, "clipboard", "failed", 0, 7, key, b"private")
+        require(b"[connect/refused]" in result.stderr and "提示".encode() in result.stderr,
+                "failed send must provide a stage and hint without changing send JSON")
+    if sys.platform.startswith("linux") and hasattr(termios, "FIONREAD"):
+        # Start typing the old value, let another process change the key, then
+        # finish typing. The first command must not claim to have set the old key.
+        with subprocess.Popen([executable, "--set-key"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=root) as writer:
+            try:
+                writer.stdin.write(key[:1])
+                writer.stdin.flush()
+                deadline = time.monotonic() + 5
+                while struct.unpack("i", fcntl.ioctl(writer.stdin.fileno(), termios.FIONREAD, bytes(4)))[0]:
+                    require(writer.poll() is None and time.monotonic() < deadline,
+                            "first writer did not read input")
+                    time.sleep(0.01)
+                other = run("--generate-key").stdout.strip()
+                concurrent = client.read_bytes()
+                out, err = writer.communicate(input=key[1:] + b"\n", timeout=5)
+                require(writer.returncode == 1 and not out and err and key not in err and other not in err,
+                        "stale --set-key claimed success or disclosed a key")
+                require(client.read_bytes() == concurrent, "stale --set-key overwrote a concurrent edit")
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+                writer.wait(timeout=5)
+                client.write_bytes(saved)
+
+    # A malformed *stored* key is repairable only via explicit, valid stdin.
+    # Existing hand-edits, encoding, unrelated settings and file identity survive.
+    broken = (b"\xef\xbb\xbf; note\r\n[Device]\r\nid = private-id\r\n"
+              b"[Transfer]\r\nchunk_size = 4096\r\n[SECURITY]\r\n"
+              b"shared_KEY_b64  =   placeholder  ; note\r\nrequire_encryption=true\r\n"
+              b"[extras]\r\nshared_key_b64 = unrelated\r\n")
+    try:
+        client.write_bytes(broken)
+        for cmd, value in (("--set-key", b"bad\n"), ("--generate-key", b""), ("--history", b"")):
+            result = run(cmd, data=value, expect=1)
+            require(not result.stdout and b"placeholder" not in result.stderr
+                    and client.read_bytes() == broken, "bad profile repaired implicitly or disclosed")
+        result = run("--send", "127.0.0.1", "1234", "--json", "dummy", expect=1)
+        check_json(result, "files", "preflight_error", 1, None, b"placeholder", b"dummy")
+        require(b"--set-key" in result.stderr, "missing repair advice")
+        repaired = run("--set-key", data=key+b"\r\n")
+        require(not repaired.stdout and not repaired.stderr
+                and client.read_bytes() == broken.replace(b"placeholder", key),
+                "repair must replace the key only, preserving CRLF, BOM and unknown fields")
+        run("--history")
+        invalid = broken.replace(b"4096", b"0")
+        client.write_bytes(invalid)
+        refused = run("--set-key", data=key+b"\n", expect=1)
+        require(not refused.stdout and key not in refused.stderr and client.read_bytes() == invalid,
+                "invalid unrelated settings must still block key repair")
+    finally:
+        client.write_bytes(saved)
+
+    # --history is tab-separated display output, not raw database content.
+    try:
+        client.write_text("[device]\nid=table\n[history]\ndb_path=table.db\n", encoding="utf-8")
+        require(not run("--history").stdout, "expected new table")
+        with closing(sqlite3.connect(str(root / "table.db"))) as db:
+            db.execute("INSERT INTO transfers(id,direction,peer_name,peer_ip,file_count,total_bytes,"
+                       "status,error,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("1", "recv", "Desk\t测试", "127.0.0.1", 1, 2, "failed", "line1\nline2", 3, 4))
+            db.commit()
+        lines = run("--history").stdout.decode("utf-8").splitlines()
+        require(lines == ["3\trecv\tfailed\tDesk 测试\t127.0.0.1\t1\t2\tline1 line2"],
+                "one history record must stay on a single row with eight columns")
+    finally:
+        client.write_bytes(saved)
+
     check_json(run("--send", "127.0.0.1", "1234", "--json", str(root / "private-missing"), expect=1),
                "files", "failed", 1, None, key, b"private-missing")
     check_json(run("--clipboard", "127.0.0.1", "1234", "--json", data=b"private_" * 33000, expect=1),
@@ -126,15 +234,30 @@ def test(executable, root):
     profile = root / "receiver.ini"
     receiver_env = dict(env, LSX_TRANSFER_CONFIG=str(profile))
 
-    def listen(payloads, framed=False, fail=False, send_file=False, lose_ack=False):
+    def listen(payloads, framed=False, fail=False, send_file=False, lose_ack=False,
+               unavailable_history=False, decline=False):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = str(sock.getsockname()[1])
+        history = "offline/history.db" if unavailable_history else "receiver.db"
         profile.write_text(
             f"[device]\nid=receiver\nname=receiver\ntcp_port={port}\n"
-            f"[security]\nshared_key_b64={key.decode('ascii')}\n[history]\ndb_path=receiver.db\n",
+            f"[security]\nshared_key_b64={key.decode('ascii')}\n[history]\ndb_path={history}\n",
             encoding="utf-8")
-        args = [executable, "--listen", "--loopback-only", "--accept"]
+        args = [executable, "--listen", "--loopback-only"]
+        if send_file:
+            # An existing plain file cannot be used as a destination directory.
+            obstacle = root / "private-obstacle"
+            obstacle.write_bytes(b"unchanged")
+            env["LSX_TRANSFER_CONFIG"] = str(profile)
+            try:
+                failed = run(*args[1:], str(obstacle), expect=1)
+                require(b"[listen/destination]" in failed.stderr and b"private" not in failed.stderr
+                        and obstacle.read_bytes() == b"unchanged", "missing receive directory advice")
+            finally:
+                env["LSX_TRANSFER_CONFIG"] = str(client)
+        if not decline:
+            args.append("--accept")
         if framed:
             args.append("--framed")
         args.extend(["--", "-inbox"])
@@ -148,6 +271,51 @@ def test(executable, root):
                 while f"Listening {port} ".encode() not in log_path.read_bytes():
                     require(receiver.poll() is None and time.monotonic() < deadline, "listen failed")
                     time.sleep(0.03)
+                if decline:
+                    check_probe(run("--test-connection", "127.0.0.1", port, "--json"),
+                                "ok", "handshake", "challenge_ok", key)
+                    result = run("--clipboard", "127.0.0.1", port, "--json", data=b"private", expect=1)
+                    check_json(result, "clipboard", "failed", 0, 7, key, b"private")
+                    require(b"[offer/declined]" in result.stderr and not target.read_bytes(),
+                            "a reachable listener may still decline a request")
+                    return
+                if send_file:
+                    # No client profile or key: a challenge is not confirmation of pairing.
+                    isolated = root / "probe-no-profile.ini"
+                    try:
+                        env["LSX_TRANSFER_CONFIG"] = str(profile)
+                        failed = run(*args[1:], expect=1)
+                        require(b"[listen/start]" in failed.stderr, "missing overlapping listener advice")
+                        env["LSX_TRANSFER_CONFIG"] = str(isolated)
+                        response = check_probe(run("--test-connection", "127.0.0.1", port, "--json"),
+                                               "ok", "handshake", "challenge_ok", key)
+                        require("密钥" in response["hint"] and "HRUFT" in response["hint"],
+                                "test must disclose its limits")
+                        result = run("--test-connection", "127.0.0.1", port, data=b"private")
+                        require(b"[handshake/challenge_ok]" in result.stdout and b"private" not in result.stdout,
+                                "missing connection success summary")
+                        require(not isolated.exists() and not (root / "receiver.db").exists()
+                                and not any((root / "-inbox").iterdir()) and not target.read_bytes(),
+                                "test touched profile/history or delivered content")
+                        # Two independently initialized temporary profiles can reach
+                        # each other but have yet to be paired.
+                        other = run("--generate-key").stdout.strip()
+                        result = run("--clipboard", "127.0.0.1", port, "--json", data=b"private", expect=1)
+                        check_json(result, "clipboard", "failed", 0, 7, key, other, b"private")
+                        require(b"[auth/auth_incomplete]" in result.stderr and not target.read_bytes(),
+                                "missing authentication stage on unpaired profiles")
+                        # The policy is local and throttled. Do not attribute an
+                        # unverified peer identity to the receiver or its history.
+                        run("--clipboard", "127.0.0.1", port, "--json", data=b"private", expect=1)
+                        log_bytes = log_path.read_bytes()
+                        require(log_bytes.count(b"[auth/auth_failed]") == 1
+                                and "报文异常".encode() in log_bytes
+                                and "拒绝传输连接：".encode() not in log_bytes
+                                and not any(value in log_bytes for value in (key, other, b"private"))
+                                and not (root / "receiver.db").exists(),
+                                "receiver must emit one rate-limited, private auth diagnostic")
+                    finally:
+                        env["LSX_TRANSFER_CONFIG"] = str(client)
                 if lose_ack:
                     # A small stdout pipe blocks the local receiver inside its
                     # clipboard callback, after input but before its final ACK.
@@ -167,7 +335,9 @@ def test(executable, root):
                         require(select.select([pipe], [], [], 5)[0] and pipe.read(1) == data[:1],
                                 "clipboard callback not reached")
                         receiver.kill()
-                        check_json(sent.result(), "clipboard", "unconfirmed", 0, len(data), key, b"private_")
+                        result = sent.result()
+                        check_json(result, "clipboard", "unconfirmed", 0, len(data), key, b"private_")
+                        require(b"[commit/unconfirmed]" in result.stderr, "missing uncertain commit advice")
                     return
                 if framed and sys.platform.startswith("linux"):
                     # Reading a directory fails with EISDIR. It must not send
@@ -182,6 +352,9 @@ def test(executable, root):
                     if framed or fail:
                         result = run("--clipboard", "127.0.0.1", port, "--json", data=payload, expect=int(fail))
                         check_json(result, "clipboard", "failed" if fail else "ok", 0, len(payload), key, payload)
+                        if unavailable_history:
+                            require(result.stderr.count("历史记录写入失败".encode()) == 1,
+                                    "missing sender history warning")
                     else:
                         require(not run("--clipboard", "127.0.0.1", port, data=payload).stdout, "legacy clipboard")
                 if fail:
@@ -190,6 +363,14 @@ def test(executable, root):
                     expected = b"".join(struct.pack(">I", len(data)) + data if framed else data + b"\n"
                                         for data in payloads)
                     require(target.read_bytes() == expected, "diagnostics or missing bytes on stdout")
+                if unavailable_history:
+                    deadline = time.monotonic() + 5
+                    while log_path.read_bytes().count(b"recv ok") < len(payloads):
+                        require(receiver.poll() is None and time.monotonic() < deadline,
+                                "missing receiver status")
+                        time.sleep(0.02)
+                    require(log_path.read_bytes().count("历史记录写入失败".encode()) == 1,
+                            "expected a single receiver warning while history is unavailable")
                 if send_file:
                     (root / "-example.txt").write_bytes(b"test")
                     require(not run("--send", "127.0.0.1", port, "--", "-example.txt").stdout, "legacy file")
@@ -221,7 +402,19 @@ def test(executable, root):
 
     texts = ["测试\n第二行".encode(), b"", b"abc\n"]
     listen(texts, send_file=True)
+    listen([], decline=True)
     listen(texts + [b"private_" * 32768], framed=True)
+    # Neither side can open this history path. Transfers are still acknowledged;
+    # only an explicit database query should fail. No changes to the obstacle.
+    try:
+        (root / "offline").write_bytes(b"not a directory")
+        client.write_text("[device]\nid=sender\n[history]\ndb_path=offline/history.db\n"
+                          f"[security]\nshared_key_b64={key.decode('ascii')}\n", encoding="utf-8")
+        require(not run("--history", expect=1).stdout, "unavailable history query succeeded")
+        listen([b"first", b"second"], framed=True, unavailable_history=True)
+        require((root / "offline").read_bytes() == b"not a directory", "history obstacle changed")
+    finally:
+        client.write_bytes(saved)
     if sys.platform.startswith("linux") and hasattr(fcntl, "F_GETPIPE_SZ"):
         listen([], lose_ack=True)
     if Path("/dev/full").exists():

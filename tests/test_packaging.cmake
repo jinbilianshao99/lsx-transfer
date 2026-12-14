@@ -1,5 +1,29 @@
 cmake_minimum_required(VERSION 3.16)
-# File-list test only. No executables are launched, and no desktop is needed.
+# File list and synthetic objdump records only; no packaged program is launched.
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/WindowsImports.cmake")
+if(DEFINED TEST_FORMAT)
+    set(table "input.dll:  file format ${TEST_FORMAT}\r\n  DLL Name: ${TEST_DLL}\r\n")
+    lsx_check_windows_imports("input.dll" "${table}" "qt6core.dll;qt6gui.dll")
+    return()
+endif()
+function(check_import format dll expected)
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-DTEST_FORMAT=${format}" "-DTEST_DLL=${dll}"
+        -P "${CMAKE_CURRENT_LIST_FILE}" RESULT_VARIABLE rc ERROR_VARIABLE err)
+    if(expected)
+        if(rc EQUAL 0 OR NOT err MATCHES "${expected}")
+            message(FATAL_ERROR "Expected refusal of ${format}/${dll}: ${err}")
+        endif()
+    elseif(NOT rc EQUAL 0)
+        message(FATAL_ERROR "${err}")
+    endif()
+endfunction()
+check_import(pei-x86-64 KERNEL32.dll "")
+check_import(coff-x86-64 Qt6Gui.dll "")
+check_import(pei-i386 KERNEL32.dll "Expected a Windows x64 PE image")
+check_import(coff-arm64 KERNEL32.dll "Expected a Windows x64 PE image")
+check_import(pei-x86-64 missing.dll "Review missing Windows runtime")
+check_import(coff-x86-64 "" "Cannot verify PE imports")
+
 string(RANDOM LENGTH 12 suffix)
 set(root "${CMAKE_CURRENT_BINARY_DIR}/package-fixture-${suffix}")
 set(sdk "${root}/qt")
@@ -13,8 +37,10 @@ endforeach()
 set(project "${root}/project")
 file(MAKE_DIRECTORY "${project}/cmake")
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/../cmake/package-windows.cmake"
+          "${CMAKE_CURRENT_LIST_DIR}/../cmake/StageWindows.cmake"
+          "${CMAKE_CURRENT_LIST_DIR}/../cmake/WindowsImports.cmake"
           "${CMAKE_CURRENT_LIST_DIR}/../cmake/BuildReceipt.cmake" DESTINATION "${project}/cmake")
-foreach(item IN ITEMS README.md LICENSE THIRD_PARTY_NOTICES.md docs/PROJECT.md docs/PROTOCOL_V1.md
+foreach(item IN ITEMS README.md LICENSE THIRD_PARTY_NOTICES.md docs/PROJECT.md docs/PROTOCOL_V1.md docs/USER_GUIDE.md
         licenses/GCC-exception-3.1.txt licenses/GPL-3.0-only.txt licenses/LGPL-3.0-only.txt
         licenses/LLVM-MinGW.txt licenses/MinGW-w64.txt licenses/liblsx-MIT.txt
         licenses/miniz-MIT.txt licenses/udt4-BSD.txt)
@@ -24,7 +50,7 @@ file(WRITE "${project}/docs/local-backup.md" "not part of the distribution")
 function(package dev expected)
     execute_process(COMMAND "${CMAKE_COMMAND}" "-DBUILD_DIR=${root}/build" "-DQT_SDK_DIR=${sdk}"
         "-DQT_RUNTIME_DIR=${root}/runtime" "-DLSX_DEVELOPMENT_PACKAGE=${dev}"
-        -P "${project}/cmake/package-windows.cmake"
+        ${objdump_arg} -P "${project}/cmake/package-windows.cmake"
         RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
     # CMake wraps its own message text at 79 columns, which can split a phrase.
     string(REGEX REPLACE "[ \t\r\n]+" " " err "${err}")
@@ -64,14 +90,60 @@ package(OFF "Stale executable or build manifest")
 file(WRITE "${root}/build/lsx-transfer-cli.exe" "fixture")
 file(APPEND "${manifest}" "changed=yes\n")
 package(OFF "Stale executable or build manifest")
+if(CMAKE_HOST_UNIX)
+    # Fail in staged import verification, after the executables have been copied.
+    # An unrelated stage is left intact; successful publication also must not
+    # remove it. No native Windows image or real objdump is needed.
+    file(WRITE "${manifest}" "release_checks=ON\ntarget=Windows-x86_64\nQt=6.12.0\n")
+    set(objdump_arg "-DPE_OBJDUMP=${root}/mock-objdump")
+    file(WRITE "${root}/build/.portable-other/keep" "other invocation")
+    foreach(format IN ITEMS pei-i386 pei-i386 pei-x86-64)
+        file(WRITE "${root}/mock-objdump"
+            "#!/bin/sh\necho 'mock: file format ${format}'\necho '  DLL Name: KERNEL32.dll'\n")
+        execute_process(COMMAND chmod +x "${root}/mock-objdump" RESULT_VARIABLE result)
+        if(NOT result EQUAL 0)
+            message(FATAL_ERROR "Cannot prepare simulated objdump")
+        endif()
+        if(format STREQUAL "pei-i386")
+            package(OFF "Expected a Windows x64 PE image")
+            if(EXISTS "${root}/build/portable")
+                message(FATAL_ERROR "Published a rejected package")
+            endif()
+        else()
+            package(OFF "")
+            if(NOT EXISTS "${root}/build/portable/SHA256SUMS")
+                message(FATAL_ERROR "Missing valid package")
+            endif()
+            package(OFF "already exists")
+        endif()
+        file(GLOB stages "${root}/build/.portable-*")
+        if(NOT stages STREQUAL "${root}/build/.portable-other" OR
+                NOT EXISTS "${root}/build/.portable-other/keep")
+            message(FATAL_ERROR "Left a stage or removed another job's files: ${stages}")
+        endif()
+    endforeach()
+    unset(objdump_arg)
+    set(runtime "${root}/runtime/libgcc_s_seh-1.dll")
+    file(RENAME "${runtime}" "${root}/outside.dll")
+    file(CREATE_LINK "${root}/outside.dll" "${runtime}" SYMBOLIC)
+    package(ON "Use a regular package file")
+    file(REMOVE "${runtime}")
+    file(RENAME "${root}/outside.dll" "${runtime}")
+endif()
 package(ON "")
 set(dir "${root}/build/portable-dev")
 if(NOT EXISTS "${dir}/libstdc++-6.dll" OR NOT EXISTS "${dir}/SHA256SUMS")
     message(FATAL_ERROR "Missing GCC runtime or checksums")
 endif()
 if(EXISTS "${dir}/docs/local-backup.md" OR NOT EXISTS "${dir}/docs/PROJECT.md"
+        OR NOT EXISTS "${dir}/docs/USER_GUIDE.md" OR NOT EXISTS "${dir}/docs/PROTOCOL_V1.md"
         OR NOT EXISTS "${dir}/licenses/liblsx-MIT.txt")
     message(FATAL_ERROR "Incorrect documentation or license contents")
+endif()
+file(SHA256 "${project}/docs/USER_GUIDE.md" guide_source)
+file(SHA256 "${dir}/docs/USER_GUIDE.md" guide_package)
+if(NOT guide_package STREQUAL guide_source)
+    message(FATAL_ERROR "Packaged user guide differs from source")
 endif()
 file(READ "${dir}/SHA256SUMS" hashes)
 file(GLOB_RECURSE actual_files LIST_DIRECTORIES FALSE RELATIVE "${dir}" "${dir}/*")
